@@ -1,5 +1,9 @@
-# 1. Base Image
-FROM ros:jazzy-ros-base
+# 1. Base Image, pinned by its multi-platform index digest (ros:jazzy-ros-base: linux/amd64 and linux/arm64, read
+# 29 Nov 2026; the same index as ros:jazzy-ros-base-noble), so every tag builds from the same base on both
+# platforms (release requirement: an image's base is pinned by digest).
+FROM ros:jazzy-ros-base@sha256:5147d3ae250ce754afd399f6bfec15b33dd4e473ca357e30432a3182031bfad6
+# Every LIDAR_MODEL the contract takes (docker/ouster_env.py MODELS), read by metrolla-edge.
+LABEL com.metrolla.driver.models="os0,os0128,os032,os064,os1,os1128,os132,os164,os2,os2128,os232,os264,osdome,osdome128,osdome32,osdome64"
 
 # 2. Build Arguments & Environment
 ARG ROS_DISTRO=jazzy
