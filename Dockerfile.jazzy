@@ -44,7 +44,12 @@ RUN if [ ! -f "${ROS2_WS}/src/ouster-ros/ouster-sdk/CMakeLists.txt" ]; then \
     fi
 
 # 6. Build using the requested format
+# COLCON_MAKE_JOBS (optional): make's parallelism inside the build. Unset (the default, every CI
+# build), make runs as before. An 8 GB arm64 unit (Jetson Orin Nano) builds natively with 2: with
+# the default it fell to 127 MB of available memory (28 Nov).
+ARG COLCON_MAKE_JOBS=
 RUN source /opt/ros/jazzy/setup.bash && \
+    if [ -n "${COLCON_MAKE_JOBS}" ]; then export MAKEFLAGS="-j${COLCON_MAKE_JOBS}"; fi && \
     colcon build --executor sequential --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
 
 # Metrolla driver contract, opt-in (METROLLA_DRIVER_CONTRACT=1, docs/METROLLA_DRIVER_CONTRACT.md):
