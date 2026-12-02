@@ -78,9 +78,12 @@ include_directories(
 add_compile_definitions(EIGEN_MPL2_ONLY)
 
 set(OUSTER_TARGET_LINKS ouster_client)
-if (BUILD_PCAP)
-  list(APPEND OUSTER_TARGET_LINKS ouster_pcap)
-endif()
+# Metrolla (docs/VENDOR_DIFF.md, "Recording playback"): ouster_pcap is linked into
+# os_pcap_component only (below), not into ouster_ros_library, so building with BUILD_PCAP=ON
+# leaves ouster_ros_library and the live os_driver linked as without it. Vendor:
+#   if (BUILD_PCAP)
+#     list(APPEND OUSTER_TARGET_LINKS ouster_pcap)
+#   endif()
 
 add_library(ouster_ros_library SHARED
   src/impl/file_util.cpp
@@ -204,6 +207,8 @@ rclcpp_components_register_node(os_pcap_component
   PLUGIN "ouster_ros::OusterPcap"
   EXECUTABLE os_pcap
 )
+# Metrolla: the pcap reader for this component only (see OUSTER_TARGET_LINKS above).
+target_link_libraries(os_pcap_component ouster_pcap)
 endif()
 
 # ==== Test ====
