@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
-"""Authorship check (Lane 5 F6): new commits and metadata name only the rule's author.
+"""Authorship check (Lane 5 F6, owner's ruling of 1 Dec 2026): no AI as an author.
 
-The owner's rule (21 Nov): every author and maintainer is Adam Szablya <aszablya@metrolla.com>,
-and nothing names an AI assistant as an author (no co-author trailers, no "generated with"
-lines, no assistant session links).
+The owner's rule (1 Dec 2026): anyone may author, open and merge pull requests; an AI must not be
+the author. Any person's name and address pass; an AI or tool identity, an AI co-author, the
+assistant markers and AI model or tool names in commit messages and pull request bodies fail.
+(Until 1 Dec the rule also required one named identity on every commit and metadata field; that
+part is gone.)
 
 What it checks, for the commits in BASE..HEAD only (history already on the base branch is never
 read, so old commits and upstream history do not fail it):
 
-  1. Each commit's author and committer are exactly the rule's identity.
-     Allowed exceptions:
-       - a merge commit GitHub made (committer GitHub <noreply@github.com>, two or more parents:
-         the merge button or "Update branch"); its author is the GitHub account that clicked;
-       - the committer GitHub <noreply@github.com> on any commit (GitHub's own web-flow
-         committer), the author is still checked;
-       - upstream commits, when .ci/authorship_upstream.txt exists (driver forks): a commit whose
-         author and committer both match a pattern there is upstream history brought in by a
-         sync. Only the assistant markers (rule 2b) are checked on those.
+  1. Each commit's author and committer are not an AI or tool identity: an address at an AI
+     vendor (anthropic.com, openai.com), an AI model or tool name (Claude, Codex, Copilot, ChatGPT,
+     GPT, Gemini, ... ) in the name or the address, or a bot account ("[bot]", "-bot", "bot@")
+     other than GitHub's own: the web-flow committer GitHub <noreply@github.com> and dependabot.
+     A person is never named here: any human name and address pass.
+     Upstream commits, when .ci/authorship_upstream.txt exists (driver forks): a commit whose
+     author and committer both match a pattern there is upstream history brought in by a sync;
+     only the assistant markers (rule 2b) are checked on those.
   2. Each commit message has
-       a. no "Co-authored-by:" trailer (any name) and no line starting "Generated with";
+       a. no "Co-authored-by:" trailer naming an AI or tool identity (rule 1's test; a person as
+          co-author is fine) and no line starting "Generated with";
        b. no assistant marker: "noreply@anthropic.com", "Claude-Session:", "claude.ai/code/session".
   3. Lines the range adds to metadata files (package.xml, setup.py, setup.cfg, pyproject.toml,
      package.json, Cargo.toml, debian/control, debian/changelog, AUTHORS/CONTRIBUTORS/MAINTAINERS)
-     name only the rule's identity in author/maintainer fields (the email must be the rule's
-     address and a person's name must be the rule's name).
+     name no AI or tool identity in author/maintainer fields (any person or company passes).
   4. Lines the range adds to any tracked file carry no assistant byline marker (rule 2b's markers
      and "Generated with [Claude").
   6. No new commit message and no pull request body names an AI model or tool (F8): Fable, Codex,
@@ -61,11 +62,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-RULE_NAME = "Adam Szablya"
-RULE_EMAIL = "aszablya@metrolla.com"
 GITHUB_COMMITTER_EMAIL = "noreply@github.com"
 UPSTREAM_FILE = ".ci/authorship_upstream.txt"
-SELF_PATHS = {".ci/authorship_check.py", ".ci/authorship_upstream.txt"}
+GRANDFATHER_FILE = ".ci/authorship_grandfathered.txt"
+SELF_PATHS = {".ci/authorship_check.py", ".ci/authorship_upstream.txt", ".ci/authorship_grandfathered.txt"}
+
+
+def is_self(path: str) -> bool:
+    """This check's own files, at the root or vendored under a component (e.g. src/*/.ci/)."""
+    return path in SELF_PATHS or any(path.endswith("/" + p) for p in SELF_PATHS)
 # sha256 of the owner's personal address, normalised by normalise_email(). Never the address.
 PERSONAL_SHA256 = {"6039027f5058f63b912bf9e253d5a61484237724ebda1c4e6edbc4294bd3936f"}
 
@@ -88,6 +93,34 @@ AI_ALLOWED_AFTER = re.compile(r"\s+(?:codec|audio|encoder|decoder|encoding|decod
                               re.I)
 FENCE = re.compile(r"^\s*(```|~~~)")
 CODE_SPAN = re.compile(r"`[^`\n]*`")
+
+
+# Rule 1: AI and tool identities (author, committer, co-author, metadata author fields).
+AI_VENDOR_DOMAIN = re.compile(r"(?:^|[@.])(?:anthropic\.com|openai\.com)$", re.I)
+AI_IDENTITY_WORD = re.compile(
+    r"(?<![a-z0-9])(?:claude|anthropic|openai|chat-?gpt|gpt(?:-?\d[\w.]*)?|codex|copilot|gemini|"
+    r"deep-?seek|fable|opus|sonnet|haiku|devin)(?![a-z0-9])", re.I)
+BOT_IDENTITY = re.compile(r"\[bot\]|(?<![a-z0-9])bot(?![a-z0-9])|-bot\b", re.I)
+# GitHub's own: the web-flow committer, and dependabot (owner, 1 Dec 2026).
+ALLOWED_BOTS = re.compile(r"^dependabot(?:\[bot\])?$|^\d+\+dependabot\[bot\]" + "@" + r"users\.noreply\.github\.com$|"
+                          r"^github$|^noreply" + "@" + r"github\.com$|^web-flow$", re.I)
+
+
+def ai_identity(name: str, email: str) -> str | None:
+    """Why NAME <EMAIL> is an AI or tool identity, or None for a person (any name passes)."""
+    name, email = (name or "").strip(), (email or "").strip().lower()
+    if ALLOWED_BOTS.search(name) or ALLOWED_BOTS.search(email):
+        return None
+    domain = email.rpartition("@")[2]
+    if domain and AI_VENDOR_DOMAIN.search(domain):
+        return f"an AI vendor address ({domain})"
+    for value in (name, email.rpartition("@")[0]):
+        m = AI_IDENTITY_WORD.search(value.replace(".", " ").replace("_", " "))
+        if m:
+            return f"names an AI model or tool ({m.group(0)!r})"
+        if BOT_IDENTITY.search(value):
+            return "a bot account (only GitHub's web-flow and dependabot are allowed)"
+    return None
 
 
 def ai_mentions(text: str) -> list[tuple[int, str]]:
@@ -113,11 +146,16 @@ def check_body(body: str | None) -> list[dict]:
     body = body or ""
     found = [{"file": "(pull request body)", "line": n, "rule": "ai-model-mention",
               "detail": f"names an AI model or tool: {w!r}"} for n, w in ai_mentions(body)]
-    for pat in ASSISTANT_MARKERS + [TRAILER_COAUTHOR]:
+    for pat in ASSISTANT_MARKERS:
         m = pat.search(body)
         if m:
             found.append({"file": "(pull request body)", "line": body.count("\n", 0, m.start()) + 1,
                           "rule": "assistant-marker", "detail": m.group(0).strip()})
+    for m in TRAILER_PERSON.finditer(body):
+        why = ai_identity(m.group(1), m.group(2))
+        if why:
+            found.append({"file": "(pull request body)", "line": body.count("\n", 0, m.start()) + 1,
+                          "rule": "co-author-trailer", "detail": f"{m.group(0).strip()}: {why}"})
     return found
 
 META_NAMES = {
@@ -175,8 +213,23 @@ def matches_any(value: str, pats: list[re.Pattern]) -> bool:
     return any(p.search(value) for p in pats)
 
 
-def rule_identity(name: str, email: str) -> bool:
-    return name.strip() == RULE_NAME and email.strip().lower() == RULE_EMAIL
+def load_grandfathered(cwd: str | None) -> set[str]:
+    """Commits let through as they are: every commit reachable from a full sha listed in
+    .ci/authorship_grandfathered.txt (one per line, # comments). A sha this clone does not have is
+    ignored. Only history that already exists can be listed: a new commit has a new sha."""
+    p = Path(cwd or ".") / GRANDFATHER_FILE
+    if not p.exists():
+        return set()
+    out: set[str] = set()
+    for line in p.read_text(encoding="utf-8").splitlines():
+        tip = line.split("#", 1)[0].strip()
+        if re.fullmatch(r"[0-9a-f]{40}", tip) and subprocess.run(
+                ["git", "cat-file", "-e", f"{tip}^{{commit}}"], cwd=cwd, capture_output=True).returncode == 0:
+            out.update(git("rev-list", tip, cwd=cwd).split())
+    return out
+
+
+TRAILER_PERSON = re.compile(r"co-authored" + r"-by\s*:\s*(.*?)\s*<([^>]*)>", re.I)
 
 
 # ---------------------------------------------------------------- commits
@@ -222,17 +275,20 @@ def check_commit(sha: str, upstream: list[re.Pattern], cwd: str | None,
     for n, w in ai_mentions(body):
         add("ai-model-mention", f"message line {n} names an AI model or tool: {w!r}")
     for m in TRAILER_COAUTHOR.finditer(body):
-        line = body[m.start():].splitlines()[0].strip()
-        add("co-author-trailer", line)
+        line = body[body.rfind("\n", 0, m.end()) + 1:].splitlines()[0].strip()  # the trailer's own line
+        who = TRAILER_PERSON.search(line)
+        why = ai_identity(who.group(1), who.group(2)) if who else ai_identity(line.split(":", 1)[-1], "")
+        if why:
+            add("co-author-trailer", f"{line}: {why}")
     for m in LINE_GENERATED.finditer(body):
         line = body[m.start():].splitlines()[0].strip()
         add("generated-with-line", line)
-    if github_made and nparents >= 2:
-        return found  # GitHub's merge button / "Update branch": author is the clicking account
-    if not rule_identity(an, ae):
-        add("author", f"{an} <{ae}>")
-    if not github_made and not rule_identity(cn, ce):
-        add("committer", f"{cn} <{ce}>")
+    why = ai_identity(an, ae)
+    if why:
+        add("author", f"{an} <{ae}>: {why}")
+    why = None if github_made else ai_identity(cn, ce)
+    if why:
+        add("committer", f"{cn} <{ce}>: {why}")
     return found
 
 
@@ -292,39 +348,28 @@ def check_meta_line(path: str, text: str, upstream: list[re.Pattern]) -> str | N
         return None
     if base in ("setup.py",) and not re.search(r"\b(author|maintainer)(_email)?\s*=", s, re.I):
         return None
-    emails = [e.lower() for e in EMAIL_RE.findall(s)]
-    bad_emails = [e for e in emails if e != RULE_EMAIL]
-    if bad_emails:
-        return f"author/maintainer address {bad_emails[0]}"
-    # names: package.xml element text, setup.py author=/maintainer=, pyproject name =, control
-    m = re.search(r"<(maintainer|author)\b[^>]*>([^<]*)</", s, re.I)
-    if m and m.group(2).strip() != RULE_NAME:
-        return f"{m.group(1)} name {m.group(2).strip()!r}"
-    m = re.search(r"\b(author|maintainer)\s*[=:]\s*['\"]([^'\"]*)['\"]", s, re.I)
-    if m and base in ("setup.py", "setup.cfg") and m.group(2).strip() != RULE_NAME:
-        return f"{m.group(1)} name {m.group(2).strip()!r}"
-    m = re.search(r"\bname\s*=\s*\"([^\"]*)\"", s)
-    if m and base == "pyproject.toml" and m.group(1).strip() != RULE_NAME:
-        return f"author name {m.group(1).strip()!r}"
-    m = re.match(r"(Maintainer|Uploaders)\s*:\s*([^<]*)<", s, re.I)
-    if m and m.group(2).strip() != RULE_NAME:
-        return f"{m.group(1)} name {m.group(2).strip()!r}"
-    m = re.match(r"-- ([^<]*)<", s)
-    if m and base == "changelog" and m.group(1).strip() != RULE_NAME:
-        return f"changelog sign-off {m.group(1).strip()!r}"
-    if authorsfile and not emails and s and RULE_NAME not in s:
-        return f"authors file entry {s[:60]!r}"
-    if base in ("setup.py", "setup.cfg", "pyproject.toml", "package.json", "cargo.toml") and not emails:
-        m = re.search(r"\b(author|maintainer)[\"']?\s*[=:]\s*['\"]([^'\"]+)['\"]", s, re.I)
-        if m and m.group(2).strip() != RULE_NAME:
-            return f"{m.group(1)} {m.group(2).strip()!r}"
+    for e in EMAIL_RE.findall(s):
+        why = ai_identity("", e)
+        if why:
+            return f"author/maintainer address {e.lower()}: {why}"
+    text = EMAIL_RE.sub(" ", s)
+    for m in re.finditer(r"<(?:maintainer|author)\b[^>]*>([^<]*)</|\b(?:author|maintainer|name)s?\s*[\"']?\s*[=:]\s*[\[{]?\s*['\"]([^'\"]*)['\"]|"
+                         r"^(?:Maintainer|Uploaders)\s*:\s*([^<]*)|^-- ([^<]*)<", text, re.I):
+        value = next((g for g in m.groups() if g), "").strip()
+        why = ai_identity(value, "") if value else None
+        if why:
+            return f"author/maintainer {value!r}: {why}"
+    if authorsfile:
+        why = ai_identity(text, "")
+        if why:
+            return f"authors file entry {s[:60]!r}: {why}"
     return None
 
 
 def check_added(base: str, head: str, upstream: list[re.Pattern], cwd: str | None) -> list[dict]:
     found = []
     for path, lineno, text in added_lines(base, head, cwd):
-        if path in SELF_PATHS or path.startswith(".ci/tests/authorship"):
+        if is_self(path) or path.startswith(".ci/tests/authorship"):
             continue
         for pat in ASSISTANT_MARKERS:
             m = pat.search(text)
@@ -346,7 +391,7 @@ def check_tree(head: str, cwd: str | None, personal: set[str] = PERSONAL_SHA256)
     found = []
     for line in r.stdout.splitlines():
         parts = line.split(":", 3)  # rev:path:line:token
-        if len(parts) != 4 or parts[1] in SELF_PATHS:
+        if len(parts) != 4 or is_self(parts[1]):
             continue
         if is_personal(parts[3], personal):
             found.append({"file": parts[1], "line": int(parts[2]), "rule": "personal-address",
@@ -366,8 +411,11 @@ def run(base: str | None, head: str, branch_only: bool, cwd: str | None = None,
             base = git("hash-object", "-t", "tree", "/dev/null", cwd=cwd).strip()
     else:
         commits = commits_in_range(base, head, cwd)
+    old = load_grandfathered(cwd)
     findings = []
     for c in commits:
+        if c in old:
+            continue  # history from before the rule (.ci/authorship_grandfathered.txt)
         findings += check_commit(c, upstream, cwd, personal)
     if commits:
         findings += check_added(base, head, upstream, cwd)
@@ -385,8 +433,8 @@ def report(res: dict, as_json: bool) -> int:
             where = f.get("commit") or f"{f['file']}:{f['line']}"
             print(f"  FAIL {where}: {f['rule']}: {f['detail']}")
         if res["findings"]:
-            print(f"{len(res['findings'])} finding(s). Rule: author and committer "
-                  f"{RULE_NAME} <{RULE_EMAIL}>, no co-author or generated-with lines, "
+            print(f"{len(res['findings'])} finding(s). Rule: no AI or tool identity as author, committer, "
+                  "co-author or metadata author; no generated-with lines or assistant markers; "
                   "no AI model or tool named in commit messages or the pull request body.")
         else:
             print("ok")
@@ -396,8 +444,10 @@ def report(res: dict, as_json: bool) -> int:
 # ---------------------------------------------------------------- self-test
 
 def self_test() -> int:
-    ok_id = {"GIT_AUTHOR_NAME": RULE_NAME, "GIT_AUTHOR_EMAIL": RULE_EMAIL,
-             "GIT_COMMITTER_NAME": RULE_NAME, "GIT_COMMITTER_EMAIL": RULE_EMAIL}
+    def ident(name, email, cname=None, cemail=None):
+        return {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                "GIT_COMMITTER_NAME": cname or name, "GIT_COMMITTER_EMAIL": cemail or email}
+    ok_id = ident("Ann Example", "ann" + _AT + "example.org")
     other = {"GIT_AUTHOR_NAME": "Someone Else", "GIT_AUTHOR_EMAIL": "someone" + _AT + "example.com",
              "GIT_COMMITTER_NAME": "Someone Else", "GIT_COMMITTER_EMAIL": "someone" + _AT + "example.com"}
     gh_merge = {"GIT_AUTHOR_NAME": "Owner Web", "GIT_AUTHOR_EMAIL": "owner" + _AT + "example.org",
@@ -439,8 +489,11 @@ def self_test() -> int:
         g("checkout", "-q", "-b", "good")
         commit("good change", {"a.txt": "a"})
         commit("metadata ok", {"pkg/package.xml":
-               f'<package><maintainer email="{RULE_EMAIL}">{RULE_NAME}</maintainer></package>\n'})
+               '<package><maintainer email="ann' + _AT + 'example.org">Ann Example</maintainer></package>\n'})
         expect("clean branch", main, "HEAD", [])
+        commit("vendored copy of the check", {"src/comp/.ci/authorship_check.py":
+               "# rule text: Generated" + " with [Claude\n"})
+        expect("a vendored copy of the check is not read", main, "HEAD", [])
 
         # GitHub merge commit ("Update branch") with the owner's web identity
         g("checkout", "-q", "main")
@@ -457,23 +510,61 @@ def self_test() -> int:
         commit("bad\n\n\U0001F916 Generated" + " with [Claude Code](https://example.invalid)", {"c.txt": "c"})
         expect("generated-with line", "good", "HEAD", ["ai-model-mention", "assistant-marker", "generated-with-line"])
 
-        g("checkout", "-q", "-b", "bad-author", "good")
+        # 1 Dec 2026: any person may author; an AI or tool identity may not.
+        g("checkout", "-q", "-b", "human-author", "good")
         commit("someone else", {"d.txt": "d"}, env=other)
-        expect("other author", "good", "HEAD", ["author", "committer"])
+        expect("another person as author and committer passes", "good", "HEAD", [])
+        commit("pair work\n\nCo-authored" + "-by: Bob Person <bob" + _AT + "example.com>", {"d2.txt": "d"})
+        expect("a person as co-author passes", "good", "HEAD", [])
 
-        g("checkout", "-q", "-b", "bad-web-edit", "good")
+        g("checkout", "-q", "-b", "web-edit", "good")
         commit("web edit, not a merge", {"e.txt": "e"}, env=gh_merge)
-        expect("github committer, non-merge, other author", "good", "HEAD", ["author"])
+        expect("github web-flow committer, a person as author", "good", "HEAD", [])
 
-        g("checkout", "-q", "-b", "bad-meta", "good")
+        ai_ids = [
+            ("Claude", "noreply" + _AT + "anthropic.com"),
+            ("Claude Code", "agent" + _AT + "example.com"),
+            ("Codex", "codex" + _AT + "openai.com"),
+            ("GitHub Copilot", "copilot" + _AT + "example.com"),
+            ("Deploy", "chatgpt-agent" + _AT + "example.com"),
+            ("github-actions[bot]", "41898282+github-actions[bot]" + _AT + "users.noreply.github.com"),
+            ("release-bot", "release-bot" + _AT + "example.com"),
+        ]
+        for i, (n, e) in enumerate(ai_ids):
+            g("checkout", "-q", "-b", f"ai-author-{i}", "good")
+            commit("change", {f"ai{i}.txt": "x"}, env=ident(n, e))
+            expect(f"AI or tool identity {n} <{e}> as author and committer", "good", "HEAD", ["author", "committer"])
+        g("checkout", "-q", "-b", "ai-committer-only", "good")
+        commit("change", {"aic.txt": "x"}, env=ident("Ann Example", "ann" + _AT + "example.org", "Claude",
+                                                    "noreply" + _AT + "anthropic.com"))
+        expect("AI committer, person as author", "good", "HEAD", ["committer"])
+        g("checkout", "-q", "-b", "dependabot", "good")
+        commit("bump x", {"dep.txt": "x"}, env=ident("dependabot[bot]",
+               "49699333+dependabot[bot]" + _AT + "users.noreply.github.com"))
+        expect("dependabot passes", "good", "HEAD", [])
+        g("checkout", "-q", "-b", "ai-coauthor", "good")
+        commit("pair\n\nCo-authored" + "-by: GitHub Copilot <copilot" + _AT + "example.com>", {"co.txt": "c"})
+        expect("an AI co-author fails", "good", "HEAD", ["co-author-trailer"])
+
+        g("checkout", "-q", "-b", "human-meta", "good")
         commit("metadata", {"x/package.xml":
                '<package><maintainer email="you' + _AT + 'example.com">You</maintainer></package>\n',
-               "x/setup.py": "setup(\n    maintainer='Someone',\n    maintainer_email='s" + _AT + "x.io',\n)\n",
-               "debian/control": "Source: x\nMaintainer: Team <team" + _AT + "x.io>\n"})
-        expect("metadata authors", "good", "HEAD", ["metadata-author"])
+               "x/setup.py": "setup(\n    name='copilot_tools',\n    maintainer='Someone',\n    maintainer_email='s"
+               + _AT + "x.io',\n)\n",
+               "debian/control": "Source: x\nMaintainer: Metrolla Inc <support" + _AT + "metrolla.com>\n"})
+        expect("metadata naming people or a company passes", "good", "HEAD", [])
+        g("checkout", "-q", "-b", "bad-meta", "good")
+        commit("metadata", {"y/package.xml":
+               '<package><maintainer email="noreply' + _AT + 'anthropic.com">Someone</maintainer>\n'
+               '<author>Claude</author></package>\n',
+               "y/setup.py": "setup(\n    author='GitHub Copilot',\n    author_email='c" + _AT + "openai.com',\n)\n",
+               "y/pyproject.toml": 'authors = [{ name = "Codex", email = "dev' + _AT + 'example.com" }]\n',
+               "debian/control": "Source: x\nMaintainer: Team <team" + _AT + "x.io>\nUploaders: build-bot <b"
+               + _AT + "x.io>\n"})
+        expect("metadata naming an AI or a bot", "good", "HEAD", ["assistant-marker", "metadata-author"])
         res = run("good", "HEAD", False, cwd=d)
-        if len([f for f in res["findings"] if f["rule"] == "metadata-author"]) != 4:
-            failures.append(f"metadata authors: expected 4 findings, got {res['findings']}")
+        if len([f for f in res["findings"] if f["rule"] == "metadata-author"]) != 6:
+            failures.append(f"AI metadata authors: expected 6 findings, got {res['findings']}")
 
         g("checkout", "-q", "-b", "bad-personal", "good")
         commit("doc", {"docs/owner.md": "Owner: P (personaltest" + _AT + "GMail.com)\n"})
@@ -486,6 +577,15 @@ def self_test() -> int:
         g("reset", "-q", "--hard", "HEAD~1")
         if normalise_email("A.B+c" + _AT + "GoogleMail.com") != "ab" + _AT + "gmail.com":
             failures.append("normalise_email")
+
+        g("checkout", "-q", "-b", "bad-vendored-file", "good")
+        commit("vendored file", {"src/comp/notes.md": "Generated" + " with [Claude Code](https://example.invalid)\n"})
+        expect("marker in a vendored file", "good", "HEAD", ["assistant-marker"])
+
+        g("checkout", "-q", "-b", "grandfathered", "good")
+        old_ai = commit("old agent commit", {"gf.txt": "g"}, env=ident("Claude", "noreply" + _AT + "anthropic.com"))
+        commit("list it", {GRANDFATHER_FILE: old_ai + "  # before the rule\n"})
+        expect("grandfathered history", "good", "HEAD", [])
 
         g("checkout", "-q", "-b", "bad-byline", "good")
         commit("doc", {"docs/x.md": "text\n\U0001F916 Generated" + " with [Claude Code](https://x)\n"})
@@ -520,6 +620,10 @@ def self_test() -> int:
     if check_body(None) or check_body("") or len(check_body("Done.\n\nModel: Sonnet.")) != 1 or \
             [f["rule"] for f in check_body("Done.\n\nhttps://" + "claude.ai/code/" + "session_x")] != ["assistant-marker"]:
         failures.append("ai-model-mention: pull request body (empty body, or one mention)")
+    if check_body("Pairing.\n\nCo-authored" + "-by: Bob Person <bob" + _AT + "example.com>") or \
+            [f["rule"] for f in check_body("x\n\nCo-authored" + "-by: Codex <c" + _AT + "openai.com>")] \
+            != ["ai-model-mention", "co-author-trailer"]:
+        failures.append("pull request body co-author: a person passes, an AI fails")
     with tempfile.TemporaryDirectory() as d2:
         def g2(*a):
             e = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", **ok_id)

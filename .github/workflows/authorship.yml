@@ -1,9 +1,10 @@
 name: Authorship
 
-# F6: every new commit and every author/maintainer field names Adam Szablya <aszablya@metrolla.com>;
-# no co-author trailers or "generated with" lines; no AI model or tool named in new commit
-# messages or the pull request body (F8). Only commits new in this pull request (or, on a
-# push, commits no other branch has) are checked: history already on the base branch is not.
+# Owner's rule, 1 Dec 2026: anyone may author, open and merge; an AI must not be the author. New
+# commits and author/maintainer fields name no AI or tool identity (any person passes); no AI
+# co-author trailers, "generated with" lines or assistant markers; no AI model or tool named in
+# new commit messages or the pull request body (F8). Only commits new in this pull request (or, on
+# a push, commits no other branch has) are checked: history already on the base branch is not.
 on:
   pull_request:
     # F8: also when the description is edited (the body is checked)
