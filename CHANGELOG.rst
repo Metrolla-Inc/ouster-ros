@@ -23,6 +23,10 @@ Changelog
   copy, ``<OUSTER_RUN_DIR>/metadata.json``, with the ports added; the mounted file is not changed. An
   explicit ``udp_port_lidar: 0`` is still refused. The check reads IP-fragmented captures (first fragments);
   the SDK's reader reassembles them.
+* [Metrolla] Recording playback, also for ``v0.15.1-metrolla.2``: replay at real time. The vendor's
+  ``os_pcap`` slept relative to the previous packet and the oversleeps added up (about 0.92x real time on an
+  OS2-128 2048x10 recording); it now paces against an absolute schedule per pass and re-anchors after a
+  stall of more than 1 s (vendor change, ``docs/VENDOR_DIFF.md``).
 * [Metrolla] Add ``sensor-tool`` to the driver image (``/usr/local/bin/sensor-tool``, ``docker/sensor_tool.py``):
   reads an Ouster sensor's address, data destination and clock source over its HTTP API and sets them
   (``probe``, ``get-net``, ``set-net``, ``set-dest``, ``set-ptp``). Tested against a fake sensor only; see

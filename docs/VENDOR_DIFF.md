@@ -96,6 +96,29 @@ linkage), the image build in CI (amd64, arm64), smoke step 7 (playback) and step
 (live and legacy); smoke step 1 checks the direct dependencies (`readelf -d`, NEEDED) that `libouster_ros_library.so` and
 `libos_driver_component.so` link neither libpcap nor libtins and `libos_pcap_component.so` links both.
 
+## Replay pacing (`os_pcap_node.cpp`, `v0.15.1-metrolla.2`)
+
+A fourth vendor change, in its own commit: recording playback replayed slower than real time.
+The vendor's `read_packets` slept, after each packet, the recorded gap to the next one minus the
+time spent publishing: `sleep_for((curr_ts - prev_ts) - (end - start))`. Every sleep overslept by
+tens of microseconds (the scheduler's wake-up latency) and nothing made up for it, so the error
+added up packet by packet: on bench3 an OS2-128 2048x10 recording (complete capture: 1,280 lidar
+datagrams/s, 128 per frame, 10.08 frames/s) replayed at about 0.92x real time
+(`/west/lidar_packets` 1,181.8/s, `/west/imu` 92.15/s, the same ratio, so pacing and not drops;
+`/west/points` 8.96 Hz). Reproduced on this machine with the two pacing loops alone: 1,400
+packets 714 us apart took 1.078 s with the vendor's sleeps (0.93x) and 0.9997 s with the fix.
+
+Changed: each pass of the file is paced against an absolute schedule, anchored at its first
+packet (`wall0 = steady_clock::now()`, `file0` = the first packet's time), and each next packet
+is published at `sleep_until(wall0 + (ts - file0))`, so oversleeping one packet shortens the wait
+for the next. A schedule more than 1 s late (a stall) or a packet time going back re-anchors at the
+current packet instead of publishing the backlog in a burst. `read_packets` runs once per loop
+pass, so each pass anchors anew. The progress print is unchanged. Proof: past-bug test
+`test_replay_paces_against_an_absolute_schedule` (and that its check fails on the vendor's
+`jazzy-0.15.1` file, where that tag is fetched); smoke step 7a counts 20 s of the looped 10-frame
+file on `/replay/lidar_packets` (at least 97% of the file's packet rate) and `/replay/points` (at
+least 9.5 Hz). Worth offering upstream.
+
 ## Differences that can change output or the sensor
 
 Each item says what changed, who it affects (legacy = the image's own command, `ros2 launch ...

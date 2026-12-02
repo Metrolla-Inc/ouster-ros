@@ -103,7 +103,9 @@ volumes:
   launch file. Nodes: `/<ns>/os_cloud` (publishes `points`, `imu`, `telemetry`, the static TF) and
   `/<ns>/os_pcap` (reads the file, publishes `metadata`, serves `get_metadata`, and passes the
   packets to `os_cloud` on `lidar_packets` and `imu_packets`). No `get_config`, `set_config`,
-  `reset`. `os_pcap` paces the packets by the recorded spacing (real time).
+  `reset`. `os_pcap` paces the packets by the recorded spacing at real time, against an absolute
+  schedule anchored at the start of each pass (a vendor change: the vendor's relative sleeps ran
+  at about 0.92x); after a stall of more than 1 s it re-anchors rather than bursting.
 - **Ports** come from the metadata (`udp_port_lidar`/`udp_port_imu`, top level in the legacy format,
   under `config_params` in the current one): `os_pcap` replays only the packets to those ports.
   `DATA_PORT`, if set, must equal the lidar port (refused naming both); `DATA_PORT + 1` is not
@@ -220,7 +222,9 @@ worth reporting upstream. It affects legacy mode too, only at shutdown.
 
 A third, build only (recording playback): `ouster-ros/CMakeLists.txt` links the SDK's
 `ouster_pcap` into `os_pcap_component` only instead of into `ouster_ros_library`, so the image's
-`BUILD_PCAP=ON` leaves the live `os_driver` linked as before (docs/VENDOR_DIFF.md).
+`BUILD_PCAP=ON` leaves the live `os_driver` linked as before (docs/VENDOR_DIFF.md). A fourth, for
+recording playback only (`os_pcap_node.cpp`): the replay is paced against an absolute schedule per
+pass instead of a relative sleep after each packet, which ran at about 0.92x real time.
 
 ## Release tags
 
