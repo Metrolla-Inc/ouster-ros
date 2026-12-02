@@ -28,7 +28,9 @@
 #      (recorded); the SDK's one-frame recording as it is keeps running (its clouds, at most
 #      one since the SDK drops the repeated frame id, are counted for the record only); RECORDING_LOOP=0 ends
 #      with exit 0 after one pass; a pcapng file and a missing RECORDING_METADATA are refused
-#      (exit 1); docker stop ends playback with exit 0.
+#      (exit 1); docker stop ends playback with exit 0. 7f: an old sensor's capture (LEGACY profile,
+#      IP-fragmented, metadata without ports): the ports are inferred, the derived metadata is
+#      used, the mounted file is unchanged, and the clouds are exact.
 set -euo pipefail
 
 IMAGE=${1:?usage: smoke.sh IMAGE [OLD_IMAGE]}
@@ -424,6 +426,7 @@ cp "$REPO/docker/smoke/recording/OS-2-128-U1_v2.3.0_1024x10.json" "$RECDIR/sdk-f
 cp "$REPO/tests/regression/recordings/sdk-frame.pcapng" "$RECDIR/sdk-frame.pcapng"
 LOOP_FRAMES=10
 python3 - "$HERE" "$RECDIR/loop10.pcap" "$LOOP_FRAMES" <<'PY'
+import json
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -432,6 +435,13 @@ rec = op.load()
 op.write_pcap(Path(sys.argv[2]), op.looping_recording(rec, int(sys.argv[3])))
 print(f"{sys.argv[2]}: {sys.argv[3]} frames of the SDK's recording, frame ids 1-{sys.argv[3]}; "
       f"recorded time from {op.recorded_start_s(rec):.3f} s")
+# An old sensor's capture (7f): LEGACY lidar profile, IP-fragmented at MTU 1500, lidar to 49916,
+# IMU to 58290, other traffic, legacy metadata with neither ports nor profile keys.
+records = op.legacy_fragmented_recording(rec, int(sys.argv[3]))
+op.write_pcap(Path(sys.argv[2]).with_name("legacy10.pcap"), records)
+Path(sys.argv[2]).with_name("legacy-no-ports.json").write_text(
+    json.dumps(op.sample_like_metadata(rec), indent=2) + "\n")
+print(f"legacy10.pcap: the same frames as LEGACY packets in {len(records)} records (IP fragments)")
 PY
 chmod 0755 "$RECDIR"
 chmod 0644 "$RECDIR"/*
@@ -531,6 +541,33 @@ set -e
 docker rm -f "$NAME" > /dev/null 2>&1 || true
 tail -n 5 "$WORK/rec-once.log"
 expect "recording: RECORDING_LOOP=0 ends by itself with exit 0 (exit $code)" test "$code" = 0
+
+echo "== 7f. an old sensor's capture: no ports in the metadata (inferred), LEGACY profile, IP fragments"
+meta_sum=$(sha256sum "$RECDIR/legacy-no-ports.json" | cut -d' ' -f1)
+docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" -e METROLLA_DRIVER_CONTRACT=1 \
+    -e LIDAR_MODEL=os2-128 -e SENSOR_ID=replay -e RECORDING_FORMAT=pcap \
+    -e "RECORDING_FILE=$R/legacy10.pcap" -e "RECORDING_METADATA=$R/legacy-no-ports.json" "$IMAGE" > /dev/null
+sleep 3
+if [[ "$(docker inspect -f '{{.State.Running}}' "$NAME")" != true ]]; then
+    fail "recording (inferred ports): driver not running (exit $(docker inspect -f '{{.State.ExitCode}}' "$NAME"))"
+    docker logs "$NAME" 2>&1 | tail -n 40
+else
+    docker logs "$NAME" 2>&1 | grep -m1 "ports inferred" || true
+    expect "recording (inferred ports): the derived metadata in the run directory has lidar 49916 and IMU 58290" \
+        docker exec "$NAME" python3 -c 'import json; m = json.load(open("/tmp/ouster/metadata.json")); assert (m["udp_port_lidar"], m["udp_port_imu"]) == (49916, 58290), m.get("udp_port_lidar")'
+    expect "recording (inferred ports): driver_params.yaml points the node at the derived metadata" \
+        docker exec "$NAME" grep -qx '    metadata: "/tmp/ouster/metadata.json"' /tmp/ouster/driver_params.yaml
+    if rec_check rec-legacy "container:$NAME" /replay/points replay_os_lidar --clouds 25 --timeout 90 \
+            --min-complete 15 --max-partial 5 --check-t --imu-topic /replay/imu --imu-frame replay_os_imu; then
+        ok "recording (inferred ports): clouds from fragmented LEGACY packets, every pixel and point time, past the end of the file; /replay/imu"
+    else
+        fail "recording (inferred ports): cloud check failed"
+    fi
+    stop_and_expect_zero recording-legacy
+fi
+docker rm -f "$NAME" > /dev/null 2>&1 || true
+expect "recording (inferred ports): the mounted metadata is unchanged" \
+    test "$(sha256sum "$RECDIR/legacy-no-ports.json" | cut -d' ' -f1)" = "$meta_sum"
 
 echo "== 7e. refusals in run mode"
 set +e
