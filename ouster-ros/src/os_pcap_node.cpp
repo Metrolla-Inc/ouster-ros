@@ -261,8 +261,16 @@ class OusterPcap : public OusterSensorNodeBase {
         auto last_update = file_start;
         const auto UPDATE_PERIOD = duration_cast<microseconds>(1s / progress_update_freq);
 
+        // Metrolla (docs/VENDOR_DIFF.md, "Replay pacing"): pace against an absolute schedule,
+        // anchored at the first packet of this pass, instead of sleeping the gap to the next
+        // packet after each one (vendor: sleep_for((curr - prev) - (end - start))): every
+        // relative sleep overslept by tens of microseconds and the error added up, replay ran
+        // at about 0.92x real time at 1,400 packets/s. A schedule more than MAX_BEHIND late
+        // (a stall) or a packet time going back is re-anchored instead of bursting to catch up.
+        const auto MAX_BEHIND = duration_cast<steady_clock::duration>(1s);
+        auto wall0 = steady_clock::now();
+        auto file0 = file_start;
         while (rclcpp::ok() && packet_read_active && payload_size) {
-            auto start = high_resolution_clock::now();
             if (packet_info.dst_port == info.config.udp_port_imu) {
                 std::memcpy(imu_packet.buf.data(), pcap.current_data(),
                             pf.imu_packet_size);
@@ -275,13 +283,19 @@ class OusterPcap : public OusterSensorNodeBase {
                 RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 1,
                     "unknown packet /w port:" << packet_info.dst_port);
             }
-            auto prev_packet_ts = packet_info.timestamp;
             payload_size = pcap.next_packet();
             packet_info = pcap.current_info();
             auto curr_packet_ts = packet_info.timestamp;
-            auto end = high_resolution_clock::now();
-            auto dt = (curr_packet_ts - prev_packet_ts) - (end - start);
-            std::this_thread::sleep_for(dt);  // pace packet generation
+            if (payload_size) {  // pace packet generation (Metrolla: absolute schedule)
+                auto due = wall0 + duration_cast<steady_clock::duration>(curr_packet_ts - file0);
+                auto now = steady_clock::now();
+                if (curr_packet_ts < file0 || now - due > MAX_BEHIND) {
+                    wall0 = now;
+                    file0 = curr_packet_ts;
+                } else {
+                    std::this_thread::sleep_until(due);
+                }
+            }
 
             if (curr_packet_ts - last_update > UPDATE_PERIOD) {
                 last_update = curr_packet_ts;

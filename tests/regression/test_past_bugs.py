@@ -168,3 +168,39 @@ def test_point_tables_still_read_window():
     """If the vendor stops reading WINDOW in the point tables, the fix above can go."""
     tables = (REPO / "ouster-ros/include/ouster_ros/sensor_point_types.h").read_text()
     assert "{ChanField::WINDOW, ChanFieldType::UINT8}" in tables
+
+
+def check_replay_pacing(source: str) -> list[str]:
+    """Bug (vendor os_pcap_node.cpp, read_packets): after each packet the replay slept the gap to
+    the next one, sleep_for((curr - prev) - (end - start)); each sleep overslept by tens of
+    microseconds and the error added up: an OS2-128 2048x10 recording (1,280 lidar packets/s)
+    replayed at about 0.92x real time on bench3 (8.96 clouds/s instead of 10.08). Replay must
+    pace against an absolute schedule anchored per pass, and re-anchor after a stall."""
+    m = re.search(r"void read_packets\(PcapReader& pcap, const PacketFormat& pf\) \{(.*?)\n    \}\n",
+                  source, re.S)
+    if not m:
+        return ["no read_packets in os_pcap_node.cpp"]
+    body = re.sub(r"//[^\n]*", "", m.group(1))
+    problems = []
+    if "sleep_for(" in body:
+        problems.append("read_packets sleeps relative to the previous packet (sleep_for)")
+    if "sleep_until(" not in body or "wall0 = steady_clock::now();" not in body:
+        problems.append("read_packets does not pace against an absolute schedule")
+    if "MAX_BEHIND" not in body:
+        problems.append("read_packets does not re-anchor after a stall")
+    return problems
+
+
+def test_replay_paces_against_an_absolute_schedule():
+    assert check_replay_pacing((REPO / "ouster-ros/src/os_pcap_node.cpp").read_text()) == []
+
+
+def test_the_pacing_check_fails_on_the_vendor_code():
+    vendor = subprocess.run(["git", "show", "jazzy-0.15.1:ouster-ros/src/os_pcap_node.cpp"],
+                            cwd=REPO, capture_output=True, text=True)
+    if vendor.returncode != 0:  # CI fetches only tag v1.0.0; the vendor tag is local
+        text = (REPO / "ouster-ros/src/os_pcap_node.cpp").read_text()
+        assert "vendor: sleep_for((curr - prev) - (end - start))" in text
+        pytest.skip("vendor tag jazzy-0.15.1 not fetched")
+    assert "std::this_thread::sleep_for(dt);" in vendor.stdout
+    assert check_replay_pacing(vendor.stdout) != []
