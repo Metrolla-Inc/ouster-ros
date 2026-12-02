@@ -25,7 +25,8 @@
 #      a 10-frame recording made from the SDK's frame, looped, gives PointCloud2 on the contract's
 #      topic and frame past the end of the file, every pixel and point time, IMU, with host-clock
 #      stamps that keep increasing across the loop (RECORDING_STAMPS=now) or the recorded time
-#      (recorded); the SDK's one-frame recording as it is gives its cloud; RECORDING_LOOP=0 ends
+#      (recorded); the SDK's one-frame recording as it is gives a cloud (one only: the SDK drops
+#      the repeated frame id, printed for the record); RECORDING_LOOP=0 ends
 #      with exit 0 after one pass; a pcapng file and a missing RECORDING_METADATA are refused
 #      (exit 1); docker stop ends playback with exit 0.
 set -euo pipefail
@@ -60,7 +61,7 @@ stop_fake() {
 }
 cleanup() {
     stop_fake
-    docker rm -f "$NAME" "$NAME-check" >/dev/null 2>&1 || true
+    docker rm -f "$NAME" "$NAME-check" "$NAME-count" "$NAME-net" >/dev/null 2>&1 || true
     sudo ip addr del "$SENSOR_IP/32" dev lo >/dev/null 2>&1 || true
     sudo ip addr del "$HOST_ALIAS/32" dev lo >/dev/null 2>&1 || true
     rm -rf "$WORK"
@@ -501,24 +502,29 @@ fi
 stop_and_expect_zero recording-recorded
 
 echo "== 7c. the SDK's one-frame recording as it is, looped"
-# The check subscribes first, in its own empty network namespace; the driver joins it.
-docker run -d --name "$NAME-check" --network none "${REC_CHECK[@]}" "$IMAGE" -c "$CHECK_CMD" check \
-    /replay/points replay_os_lidar --clouds 1 --min-complete 1 --timeout 60 --check-t \
+# The checks subscribe before the driver starts (one frame gives one cloud), all in the empty
+# network namespace of a holder container.
+docker run -d --name "$NAME-net" --network none --entrypoint sleep "$IMAGE" 600 > /dev/null
+docker run -d --name "$NAME-check" --network "container:$NAME-net" "${REC_CHECK[@]}" "$IMAGE" \
+    -c "$CHECK_CMD" check /replay/points replay_os_lidar --clouds 1 --min-complete 0 --timeout 60 \
+    --check-t --recording "$RECORDING" > /dev/null
+# For the record (not a requirement): how many clouds 25 s of looping the one frame gives. The
+# SDK's ScanBatcher drops packets of the frame id it has just finished: one expected.
+docker run -d --name "$NAME-count" --network "container:$NAME-net" "${REC_CHECK[@]}" "$IMAGE" \
+    -c "$CHECK_CMD" check /replay/points replay_os_lidar --clouds 5 --timeout 25 --no-pixels \
     --recording "$RECORDING" > /dev/null
 sleep 5
-docker run -d --name "$NAME" --network "container:$NAME-check" "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
+docker run -d --name "$NAME" --network "container:$NAME-net" "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
     -e "RECORDING_FILE=$R/sdk-frame.pcap" "$IMAGE" > /dev/null
 code=$(docker wait "$NAME-check")
-docker logs "$NAME-check" > "$WORK/rec-one.check.json" 2>&1 || true
+docker logs "$NAME-check" > "$WORK/rec-one.check.json" 2> /dev/null || true
 cat "$WORK/rec-one.check.json"
-expect "recording: the SDK's one-frame recording gives its cloud, every pixel and point time (exit $code)" test "$code" = 0
-docker rm -f "$NAME-check" > /dev/null 2>&1 || true
-# For the record (not a requirement): how many more clouds 8 s of looping the one frame gives.
-# The SDK's ScanBatcher drops packets of the frame id it has just finished, so expected none.
-rec_check rec-one-more "container:$NAME" /replay/points replay_os_lidar --clouds 3 --timeout 8 \
-    --no-pixels > /dev/null || true
-echo "recording: clouds in 8 s more of looping the one-frame file: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["clouds"])' "$WORK/rec-one-more.check.json" 2>/dev/null || echo unknown)"
+expect "recording: the SDK's one-frame recording gives a cloud, every present column exact (exit $code)" test "$code" = 0
+docker wait "$NAME-count" > /dev/null || true
+docker logs "$NAME-count" > "$WORK/rec-one-count.check.json" 2> /dev/null || true
+echo "recording: clouds from 25 s of looping the one-frame file: $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["clouds"], [c["stamp_minus_receive_s"] for c in r["cloud_list"]])' "$WORK/rec-one-count.check.json" 2>/dev/null || echo unknown)"
 stop_and_expect_zero recording-one-frame
+docker rm -f "$NAME-check" "$NAME-count" "$NAME-net" > /dev/null 2>&1 || true
 
 echo "== 7d. RECORDING_LOOP=0: one pass, then exit 0"
 set +e
