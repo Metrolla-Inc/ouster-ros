@@ -477,10 +477,17 @@ rec_check() {  # LABEL NETWORK check_cloud args...
 }
 
 RATE_CMD='source /opt/ros/jazzy/setup.bash && source /opt/ros2_ws/install/setup.bash && python3 /repo/docker/smoke/count_rate.py "$@"'
-rec_rate() {  # LABEL NETWORK count_rate args...: the rates as JSON in $WORK/LABEL.rate.json
-    local label=$1 net=$2; shift 2
-    docker run --rm --network "$net" "${REC_CHECK[@]}" "$IMAGE" -c "$RATE_CMD" rate "$@" \
-        > "$WORK/$label.rate.json" || true
+rec_rate() {  # LABEL NETWORK PACKET_TOPIC POINTS_TOPIC: rates as JSON in $WORK/LABEL.rate.json
+    # Two counters at once, one per topic and process (count_rate.py).
+    local label=$1 net=$2 packets=$3 points=$4
+    docker run --rm --network "$net" "${REC_CHECK[@]}" "$IMAGE" -c "$RATE_CMD" rate --packets "$packets" \
+        > "$WORK/$label.packets.json" &
+    local pid=$!
+    docker run --rm --network "$net" "${REC_CHECK[@]}" "$IMAGE" -c "$RATE_CMD" rate --points "$points" \
+        > "$WORK/$label.points.json" || true
+    wait "$pid" || true
+    python3 -c 'import json, sys; print(json.dumps({**json.load(open(sys.argv[1])), **json.load(open(sys.argv[2]))}))' \
+        "$WORK/$label.packets.json" "$WORK/$label.points.json" > "$WORK/$label.rate.json" || true
     echo "$label: $(cat "$WORK/$label.rate.json")"
 }
 
@@ -512,7 +519,7 @@ else
     # Pacing (past bug, docs/VENDOR_DIFF.md "Replay pacing": the vendor's relative sleeps replayed
     # at about 0.92x real time): 20 s of the looped file at >= 97% of its packet rate, and
     # clouds at >= 9.5 Hz.
-    rec_rate rec-rate "container:$NAME" /replay/lidar_packets /replay/points --warmup 3 --seconds 20
+    rec_rate rec-rate "container:$NAME" /replay/lidar_packets /replay/points
     expect "recording: replay paced at real time (lidar packets >= 97% of the file's rate, clouds >= 9.5 Hz)" \
         python3 -c '
 import json, sys
@@ -601,7 +608,7 @@ expect "recording (inferred ports): the mounted metadata is unchanged" \
 echo "== 7g. a recording that starts mid-frame, looped: clouds per pass (for the record, not a requirement)"
 docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
     -e "RECORDING_FILE=$R/loop10-partial-first.pcap" "$IMAGE" > /dev/null
-rec_rate rec-partial "container:$NAME" /replay/lidar_packets /replay/points --warmup 3 --seconds 20
+rec_rate rec-partial "container:$NAME" /replay/lidar_packets /replay/points
 python3 -c '
 import json, sys
 got, want = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
