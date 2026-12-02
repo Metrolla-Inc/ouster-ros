@@ -250,6 +250,14 @@ class Recording:
     metadata_format: str = ""  # legacy (flat) or current
     prod_line: str = ""
     facts: dict = field(default_factory=dict)  # what the pcap check found
+    lidar_packet_bytes: int | None = None  # from the metadata's data format and profile
+    imu_packet_bytes: int | None = None  # 48 with the LEGACY IMU profile
+    # Ports the metadata does not have (absent or null), inferred from the recording; the
+    # metadata is then passed to the node as a derived copy with the ports added (derived_json).
+    ports_inferred: tuple[str, ...] = ()
+    derived_json: str = ""
+    _meta: dict = field(default_factory=dict, repr=False)
+    _port_section: str = ""  # "" (legacy: top level) or "config_params"
 
     @property
     def timestamp_mode(self) -> str:
@@ -305,8 +313,10 @@ class Settings:
 
     @property
     def metadata_path(self) -> str:
-        """Live: where the driver writes the sensor's metadata. Recording: the file it reads."""
-        if self.recording:
+        """Live: where the driver writes the sensor's metadata. Recording: the file it reads, the
+        mounted one or, with ports inferred from the recording, the derived copy in the run
+        directory."""
+        if self.recording and not self.recording.derived_json:
             return self.recording.metadata
         return self.run_dir.rstrip("/") + "/metadata.json"
 
@@ -664,16 +674,32 @@ def parse_recording(env: Mapping[str, str], get, recording_mode: bool, data_port
     if found:
         problems += found
         return None
+    if recording.ports_inferred:
+        found = infer_ports(rec_file, recording)
+        if found:
+            problems += found
+            return None
     if data_port is not None and data_port != recording.lidar_port:
-        problems.append(f"DATA_PORT={data_port} is not the recording's lidar port: "
-                        f"RECORDING_METADATA={shown(rec_meta)} says udp_port_lidar "
-                        f"{recording.lidar_port}; accepted: DATA_PORT={recording.lidar_port} or "
-                        "unset (in recording mode the ports come from the metadata)")
+        if "lidar" in recording.ports_inferred:
+            problems.append(f"DATA_PORT={data_port} is not the recording's lidar port: "
+                            f"RECORDING_METADATA={shown(rec_meta)} has no udp_port_lidar and "
+                            f"RECORDING_FILE={shown(rec_file)} carries the lidar packets "
+                            f"({recording.lidar_packet_bytes} bytes) to port "
+                            f"{recording.lidar_port}; accepted: DATA_PORT={recording.lidar_port} "
+                            "or unset")
+        else:
+            problems.append(f"DATA_PORT={data_port} is not the recording's lidar port: "
+                            f"RECORDING_METADATA={shown(rec_meta)} says udp_port_lidar "
+                            f"{recording.lidar_port}; accepted: DATA_PORT={recording.lidar_port} "
+                            "or unset (in recording mode the ports come from the metadata)")
         return None
-    found, recording.facts = inspect_pcap(rec_file, recording.lidar_port)
+    found, facts = inspect_pcap(rec_file, recording.lidar_port)
+    recording.facts.update(facts)
     if found:
         problems += found
         return None
+    if recording.ports_inferred:
+        recording.derived_json = derived_metadata(recording)
     return recording
 
 
@@ -784,24 +810,135 @@ def inspect_metadata(path: str, rec: Recording) -> list[str]:
         elif rows is not None and len(value) != rows:
             out.append(f"{name}: {where}{key} has {len(value)} entries for {rows} rows "
                        "(pixels_per_column); accepted: one per row")
+    # Ports: absent or null ones are inferred from the recording (infer_ports); an explicit 0
+    # lidar port means lidar data was off and is refused.
     lidar, imu = cfg.get("udp_port_lidar"), cfg.get("udp_port_imu")
-    if not _int(lidar) or not 1 <= lidar <= 65535:
+    inferred = []
+    if lidar is None:
+        inferred.append("lidar")
+    elif not _int(lidar) or not 1 <= lidar <= 65535:
         out.append(f"{name}: {prefix['cfg']}udp_port_lidar is {json.dumps(lidar)}; accepted: the "
                    "UDP port 1-65535 the sensor sent lidar data to (the driver replays the packets "
-                   "to that port only; 0 means lidar data was off)")
-    if not _int(imu) or not 0 <= imu <= 65535:
+                   "to that port only; 0 means lidar data was off), or no udp_port_lidar (then "
+                   "the port is inferred from the recording)")
+    if imu is None:
+        inferred.append("imu")
+    elif not _int(imu) or not 0 <= imu <= 65535:
         out.append(f"{name}: {prefix['cfg']}udp_port_imu is {json.dumps(imu)}; accepted: the UDP "
-                   "port 0-65535 the sensor sent IMU data to")
+                   "port 0-65535 the sensor sent IMU data to, or no udp_port_imu")
     if rec.metadata_format == "current" and cfg.get("udp_dest") == "":
         out.append(f"{name}: config_params.udp_dest is empty, which the Ouster SDK reads as lidar "
                    "data switched off (no cloud would be published); accepted: the metadata of a "
                    "sensor that was sending data (udp_dest set)")
+    if not out:
+        rec.lidar_packet_bytes, rec.imu_packet_bytes, why = packet_sizes(fmt)
+        if inferred and rec.lidar_packet_bytes is None:
+            out.append(f"{name} has no {prefix['cfg']}udp_port_{inferred[0]} and {why}, so the "
+                       "port cannot be inferred from the recording; accepted: metadata with "
+                       "udp_port_lidar and udp_port_imu, or a profile this image can size: "
+                       + ", ".join(sorted(PROFILE_PIXEL_BYTES)))
     if out:
         return out
-    rec.lidar_port, rec.imu_port = lidar, imu
+    rec.lidar_port = lidar if lidar is not None else 0
+    rec.imu_port = imu if imu is not None else 0
+    rec.ports_inferred = tuple(inferred)
+    rec._meta, rec._port_section = meta, ("config_params" if present else "")
     prod_line = info.get("prod_line")
     rec.prod_line = prod_line if isinstance(prod_line, str) else ""
     return []
+
+
+# Bytes per pixel of each lidar profile, and the packet layout around them (the SDK's
+# ouster_client/src/parsing.cpp: the profile table and PacketFormat::Impl). LEGACY: no packet
+# header or footer, 16-byte column header, 4-byte column footer; the others: 32-byte packet
+# header and footer, 12-byte column header.
+PROFILE_PIXEL_BYTES = {
+    "LEGACY": 12, "RNG19_RFL8_SIG16_NIR16_DUAL": 16, "RNG19_RFL8_SIG16_NIR16": 12,
+    "RNG15_RFL8_NIR8": 4, "FIVE_WORD_PIXEL": 20, "FUSA_RNG15_RFL8_NIR8_DUAL": 8,
+    "RNG15_RFL8_NIR8_DUAL": 8, "RNG15_RFL8_NIR8_ZONE16": 8, "RNG19_RFL8_SIG16_NIR16_ZONE16": 12,
+    "RNG15_RFL8_WIN8": 4, "RNG19_RFL8_SIG16_NIR16_RGB16": 16,
+    "RNG19_RFL8_SIG16_NIR16_RGB16_DUAL": 20,
+}
+LEGACY_IMU_PACKET_BYTES = 48
+# How many UDP datagrams (unfragmented or first fragments) the port inference reads at most.
+INFERENCE_DATAGRAMS = 512
+
+
+def packet_sizes(fmt: dict) -> tuple[int | None, int | None, str]:
+    """(lidar packet bytes, IMU packet bytes or None, why the lidar size is unknown) from a
+    metadata data format. Without udp_profile_lidar / udp_profile_imu the SDK takes LEGACY (old
+    firmware writes neither)."""
+    lidar_profile = fmt.get("udp_profile_lidar", "LEGACY")
+    imu_profile = fmt.get("udp_profile_imu", "LEGACY")
+    imu = LEGACY_IMU_PACKET_BYTES if imu_profile == "LEGACY" else None
+    if lidar_profile not in PROFILE_PIXEL_BYTES:
+        return None, imu, f"its lidar profile {json.dumps(lidar_profile)} is not one this image can size"
+    rows, cols = fmt["pixels_per_column"], fmt["columns_per_packet"]
+    if lidar_profile == "LEGACY":
+        return cols * (16 + rows * PROFILE_PIXEL_BYTES["LEGACY"] + 4), imu, ""
+    return 32 + cols * (12 + rows * PROFILE_PIXEL_BYTES[lidar_profile]) + 32, imu, ""
+
+
+def infer_ports(path: str, rec: Recording) -> list[str]:
+    """The ports the metadata does not have, from the recording: the lidar port is the one
+    destination port whose datagrams are the metadata's lidar packet size; the IMU port the one
+    other port with LEGACY IMU packets (48 bytes), or none. Reads at most INFERENCE_DATAGRAMS
+    datagrams (sizes from the UDP header, so first fragments count with the whole datagram's
+    size) within SCAN_BYTES."""
+    name = f"RECORDING_FILE={shown(path)}"
+    problems, opened = _open_pcap(name, path)
+    if opened is None:
+        return problems
+    handle, order, linktype, _ = opened
+    sizes: Counter[tuple[int, int]] = Counter()
+    with handle:
+        try:
+            for port, length, _short in _udp_datagrams(handle, order, linktype, SCAN_BYTES):
+                sizes[(port, length)] += 1
+                if sum(sizes.values()) >= INFERENCE_DATAGRAMS:
+                    break
+        except _Damaged as exc:
+            return [f"{name}: record {exc.record} claims {exc.caplen} bytes, more than libpcap "
+                    f"reads ({MAX_CAPLEN}); a damaged file"]
+    found = ", ".join(f"{p} ({n} x {b} bytes)" for (p, b), n in sizes.most_common(8)) or "none"
+    lidar_size, imu_size = rec.lidar_packet_bytes, rec.imu_packet_bytes
+    meta = f"RECORDING_METADATA={shown(rec.metadata)}"
+    out = []
+    lidar_ports = sorted({p for p, b in sizes if b == lidar_size})
+    if "lidar" in rec.ports_inferred:
+        if len(lidar_ports) != 1:
+            what = "no destination port" if not lidar_ports else \
+                f"{len(lidar_ports)} destination ports ({', '.join(map(str, lidar_ports))})"
+            return [f"{name}: {meta} has no udp_port_lidar, and {what} in the recording carries "
+                    f"datagrams of its lidar packet size ({lidar_size} bytes), so the lidar port "
+                    f"cannot be inferred; datagrams found (port, count x size): {found}. "
+                    "Accepted: a recording with exactly one such port, or metadata with "
+                    "udp_port_lidar"]
+        rec.lidar_port = lidar_ports[0]
+    if "imu" in rec.ports_inferred:
+        imu_ports = sorted({p for p, b in sizes if b == imu_size and p != rec.lidar_port}) \
+            if imu_size else []
+        if len(imu_ports) > 1:
+            out.append(f"{name}: {meta} has no udp_port_imu, and {len(imu_ports)} destination "
+                       f"ports ({', '.join(map(str, imu_ports))}) carry datagrams of the IMU packet "
+                       f"size ({imu_size} bytes), so the IMU port cannot be inferred; datagrams "
+                       f"found (port, count x size): {found}. Accepted: one such port or none, or "
+                       "metadata with udp_port_imu")
+        else:
+            rec.imu_port = imu_ports[0] if imu_ports else 0
+    rec.facts["ports_inferred"] = {"lidar": rec.lidar_port, "lidar_packet_bytes": lidar_size,
+                                   "imu": rec.imu_port or None, "datagrams_read": sum(sizes.values())}
+    return out
+
+
+def derived_metadata(rec: Recording) -> str:
+    """The metadata with the inferred ports added in its own format (top level in the legacy
+    format, config_params in the current one); everything else as it is."""
+    meta = json.loads(json.dumps(rec._meta))
+    section = meta[rec._port_section] if rec._port_section else meta
+    section["udp_port_lidar"] = rec.lidar_port
+    section["udp_port_imu"] = rec.imu_port
+    return json.dumps(meta, indent=2) + "\n"
 
 
 # The pcap reader is the SDK's PcapReader (ouster_pcap/src/pcap.cpp): libtins' FileSniffer over
@@ -840,8 +977,11 @@ def _ip_offset(linktype: int, frame: bytes) -> int | None:
     return off if ether_type in (0x0800, 0x86DD) else None
 
 
-def _udp(frame: bytes, ip: int) -> tuple[int, bool] | None:
-    """(destination port, cut short) of a UDP datagram's first fragment, or None."""
+def _udp(frame: bytes, ip: int) -> tuple[int, int, bool] | None:
+    """(destination port, UDP payload bytes, cut short) of an unfragmented UDP datagram or of a
+    first fragment, or None. The payload size is the UDP header's length, so a first fragment
+    gives the whole datagram's size; later fragments carry no UDP header (the SDK's reader
+    reassembles them, ouster_pcap/src/pcap.cpp with ip_reassembler.cpp)."""
     if len(frame) < ip + 1:
         return None
     version = frame[ip] >> 4
@@ -858,71 +998,109 @@ def _udp(frame: bytes, ip: int) -> tuple[int, bool] | None:
         udp, end = ip + 40, ip + 40 + struct.unpack_from("!H", frame, ip + 4)[0]
     else:
         return None
-    if len(frame) < udp + 4:
+    if len(frame) < udp + 6:
         return None
-    return struct.unpack_from("!H", frame, udp + 2)[0], len(frame) < end
+    port, length = struct.unpack_from("!HH", frame, udp + 2)
+    return port, max(0, length - 8), len(frame) < end
+
+
+class _Damaged(Exception):
+    def __init__(self, record: int, caplen: int):
+        super().__init__(record, caplen)
+        self.record, self.caplen = record, caplen
+
+
+class _ScanState:
+    packets = 0
+    scanned = PCAP_HEADER_BYTES
+
+
+def _udp_datagrams(handle, order: str, linktype: int, limit: int, state: _ScanState | None = None):
+    """(port, UDP payload bytes, cut short) of each UDP datagram (unfragmented, or first
+    fragment) of an open pcap past its header, up to `limit` bytes into the file. Raises
+    _Damaged for a record longer than libpcap reads."""
+    state = state or _ScanState()
+    while state.scanned < limit:
+        record = handle.read(PCAP_RECORD_BYTES)
+        if len(record) < PCAP_RECORD_BYTES:
+            return
+        caplen = struct.unpack_from(order + "I", record, 8)[0]
+        if caplen > MAX_CAPLEN:
+            raise _Damaged(state.packets + 1, caplen)
+        frame = handle.read(caplen)
+        state.scanned += PCAP_RECORD_BYTES + caplen
+        if len(frame) < caplen:
+            return  # a cut-off last record: the reader stops there too
+        state.packets += 1
+        ip = _ip_offset(linktype, frame)
+        found = None if ip is None else _udp(frame, ip)
+        if found is not None:
+            yield found
+
+
+def _open_pcap(name: str, path: str):
+    """(problems, (handle, byte order, link type, timestamp resolution) or None)."""
+    problems, handle = _open_recording(name, path, "a classic pcap file")
+    if handle is None:
+        return problems, None
+    header = handle.read(PCAP_HEADER_BYTES)
+    magic = header[:4]
+    problem = None
+    if magic == PCAPNG_MAGIC:
+        problem = (f"{name} is a pcapng file; the driver takes classic pcap only. Convert on the "
+                   "host: editcap -F pcap IN.pcapng OUT.pcap")
+    elif magic not in PCAP_MAGICS:
+        problem = (f"{name} is not a classic pcap file (it starts {magic.hex(' ') or 'empty'}); "
+                   "accepted: classic pcap (magic d4 c3 b2 a1, a1 b2 c3 d4, or the nanosecond "
+                   "4d 3c b2 a1, a1 b2 3c 4d). Rewrite it on the host: editcap -F pcap IN OUT")
+    elif len(header) < PCAP_HEADER_BYTES:
+        problem = (f"{name} is shorter than a pcap header ({len(header)} of {PCAP_HEADER_BYTES} "
+                   "bytes); accepted: a whole classic pcap file")
+    if problem:
+        handle.close()
+        return [problem], None
+    order, resolution = PCAP_MAGICS[magic]
+    linktype = struct.unpack_from(order + "I", header, 20)[0] & 0x0FFFFFFF
+    if linktype not in LINKTYPES:
+        handle.close()
+        return [f"{name} has link type {linktype}; accepted: Ethernet (1) or Linux cooked "
+                "capture (113) recordings. Record on the sensor's Ethernet interface "
+                "(tcpdump -i <interface>; newer tcpdump writes type 276 for -i any)"], None
+    return [], (handle, order, linktype, resolution)
 
 
 def inspect_pcap(path: str, lidar_port: int, limit: int = SCAN_BYTES) -> tuple[list[str], dict]:
     """Problems with the pcap (one line each, naming RECORDING_FILE) and what the check found.
     Reads the header and the records up to `limit` bytes into the file, or until it has seen
-    ENOUGH_LIDAR_PACKETS UDP packets to the lidar port."""
+    ENOUGH_LIDAR_PACKETS UDP datagrams to the lidar port."""
     name = f"RECORDING_FILE={shown(path)}"
-    problems, handle = _open_recording(name, path, "a classic pcap file")
-    if handle is None:
+    problems, opened = _open_pcap(name, path)
+    if opened is None:
         return problems, {}
+    handle, order, linktype, resolution = opened
+    ports: Counter[int] = Counter()
+    to_lidar = truncated = 0
+    state = _ScanState()
+    damaged = None
     with handle:
         size = os.fstat(handle.fileno()).st_size
-        header = handle.read(PCAP_HEADER_BYTES)
-        magic = header[:4]
-        if magic == PCAPNG_MAGIC:
-            return [f"{name} is a pcapng file; the driver takes classic pcap only. Convert on the "
-                    "host: editcap -F pcap IN.pcapng OUT.pcap"], {}
-        if magic not in PCAP_MAGICS:
-            return [f"{name} is not a classic pcap file (it starts {magic.hex(' ') or 'empty'}); "
-                    "accepted: classic pcap (magic d4 c3 b2 a1, a1 b2 c3 d4, or the nanosecond "
-                    "4d 3c b2 a1, a1 b2 3c 4d). Rewrite it on the host: editcap -F pcap IN OUT"], {}
-        if len(header) < PCAP_HEADER_BYTES:
-            return [f"{name} is shorter than a pcap header ({len(header)} of {PCAP_HEADER_BYTES} "
-                    "bytes); accepted: a whole classic pcap file"], {}
-        order, resolution = PCAP_MAGICS[magic]
-        linktype = struct.unpack_from(order + "I", header, 20)[0] & 0x0FFFFFFF
-        if linktype not in LINKTYPES:
-            return [f"{name} has link type {linktype}; accepted: Ethernet (1) or Linux cooked "
-                    "capture (113) recordings. Record on the sensor's Ethernet interface "
-                    "(tcpdump -i <interface>; newer tcpdump writes type 276 for -i any)"], {}
-        ports: Counter[int] = Counter()
-        packets = to_lidar = truncated = 0
-        scanned = PCAP_HEADER_BYTES
-        damaged = None
-        while scanned < limit and to_lidar < ENOUGH_LIDAR_PACKETS:
-            record = handle.read(PCAP_RECORD_BYTES)
-            if len(record) < PCAP_RECORD_BYTES:
-                break
-            caplen = struct.unpack_from(order + "I", record, 8)[0]
-            if caplen > MAX_CAPLEN:
-                damaged = (packets + 1, caplen)
-                break
-            frame = handle.read(caplen)
-            scanned += PCAP_RECORD_BYTES + caplen
-            if len(frame) < caplen:
-                break  # a cut-off last record: the reader stops there too
-            packets += 1
-            ip = _ip_offset(linktype, frame)
-            found = None if ip is None else _udp(frame, ip)
-            if found is None:
-                continue
-            port, short = found
-            ports[port] += 1
-            if port == lidar_port:
-                to_lidar += 1
-                truncated += short
-    whole = scanned >= size
+        try:
+            for port, _length, short in _udp_datagrams(handle, order, linktype, limit, state):
+                ports[port] += 1
+                if port == lidar_port:
+                    to_lidar += 1
+                    truncated += short
+                    if to_lidar >= ENOUGH_LIDAR_PACKETS:
+                        break
+        except _Damaged as exc:
+            damaged = (exc.record, exc.caplen)
+    whole = state.scanned >= size
     facts = {"byte_order": "little-endian" if order == "<" else "big-endian",
              "timestamps": resolution, "linktype": f"{linktype} ({LINKTYPES[linktype]})",
-             "scanned_packets": packets, "scanned_whole_file": whole,
+             "scanned_packets": state.packets, "scanned_whole_file": whole,
              "udp_packets_to_lidar_port": to_lidar}
-    where = "" if whole or to_lidar else f" in its first {max(1, scanned // (1024 * 1024))} MiB"
+    where = "" if whole or to_lidar else \
+        f" in its first {max(1, state.scanned // (1024 * 1024))} MiB"
     if damaged:
         return [f"{name}: record {damaged[0]} claims {damaged[1]} bytes, more than libpcap reads "
                 f"({MAX_CAPLEN}); a damaged file"], facts
@@ -931,8 +1109,8 @@ def inspect_pcap(path: str, lidar_port: int, limit: int = SCAN_BYTES) -> tuple[l
         held = f"the UDP destination ports it holds: {common}" if ports else \
             "it holds no UDP packets at all"
         return [f"{name} has no UDP packet to the lidar port {lidar_port} that RECORDING_METADATA "
-                f"names{where} ({packets} packets read); {held}. Accepted: a recording of this "
-                "sensor's data with its own metadata"], facts
+                f"names{where} ({state.packets} packets read); {held}. Accepted: a recording of "
+                "this sensor's data with its own metadata"], facts
     if truncated:
         return [f"{name}: {truncated} of {to_lidar} packets to the lidar port {lidar_port} were "
                 "captured cut short (snap length below the packet size). Record with tcpdump -s 0"
@@ -1058,9 +1236,18 @@ def render_recording(s: Settings, body: str) -> str:
         f"# RECORDING_STAMPS {r.stamps}: timestamp_mode {r.timestamp_mode}"
         + (" (the host clock at replay; recorded spacing kept, never going back at a loop)"
            if r.stamps == "now" else " (the packets' time as recorded; repeats at a loop)"),
-        f"# Ports from the metadata: lidar {r.lidar_port}, IMU {r.imu_port} (the packets replayed; "
-        "no socket is opened).",
     ]
+    if r.ports_inferred:
+        header += [
+            f"# Ports inferred from the recording: lidar {r.lidar_port} (size "
+            f"{r.lidar_packet_bytes}), IMU {r.imu_port or 'none'} (the metadata has no "
+            f"{' or '.join('udp_port_' + p for p in r.ports_inferred)}).",
+            f"# Derived metadata with these ports: {s.metadata_path} (the mounted "
+            "RECORDING_METADATA is not changed).",
+        ]
+    else:
+        header.append(f"# Ports from the metadata: lidar {r.lidar_port}, IMU {r.imu_port} (the "
+                      "packets replayed; no socket is opened).")
     footer = ["    # Added by the contract: the nodes start themselves (configure, activate), no "
               "launch file.",
               "    auto_start: true",
@@ -1099,6 +1286,9 @@ def describe(s: Settings) -> dict:
         "file": r.file, "format": r.format, "loop": r.loop, "metadata": r.metadata,
         "metadata_format": r.metadata_format, "prod_line": r.prod_line, "stamps": r.stamps,
         "lidar_port": r.lidar_port, "imu_port": r.imu_port, "pcap": r.facts,
+        "lidar_packet_bytes": r.lidar_packet_bytes,
+        "ports_inferred": list(r.ports_inferred),
+        "derived_metadata": s.metadata_path if r.derived_json else None,
         "nodes": [s.namespace + "/" + n for n in PCAP_NODE_NAMES],
     }
     return {
@@ -1145,10 +1335,14 @@ def broken(message: str) -> int:
 
 def write_params(s: Settings, text: str) -> None:
     os.makedirs(s.run_dir, mode=0o700, exist_ok=True)
-    tmp = s.params_path + ".tmp"
+    write_file(s.params_path, text)
+
+
+def write_file(path: str, text: str) -> None:
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         handle.write(text)
-    os.replace(tmp, s.params_path)
+    os.replace(tmp, path)
 
 
 def exec_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -1169,6 +1363,8 @@ def cmd_run(env: Mapping[str, str]) -> int:
     child_env = exec_env(env)
     try:
         write_params(s, text)
+        if s.recording and s.recording.derived_json:
+            write_file(s.metadata_path, s.recording.derived_json)
         os.makedirs(child_env["ROS_LOG_DIR"], exist_ok=True)
     except OSError as exc:
         return refuse([f"cannot write {exc.filename or s.run_dir} ({exc.strerror}) as uid "
@@ -1177,8 +1373,11 @@ def cmd_run(env: Mapping[str, str]) -> int:
                        "(or point OUSTER_RUN_DIR and ROS_LOG_DIR at a writable volume)"])
     r = s.recording
     if r:
+        inferred = (f", ports inferred from the recording: lidar {r.lidar_port} (size "
+                    f"{r.lidar_packet_bytes}), IMU {r.imu_port or 'none'}, derived metadata "
+                    f"{s.metadata_path}") if r.ports_inferred else ""
         print(f"{PROG}: recording playback of {r.file} ({'loop' if r.loop else 'once'}, metadata "
-              f"{r.metadata}, {r.prod_line or 'no prod_line'}), expected model {s.model.label}, "
+              f"{r.metadata}{inferred}, {r.prod_line or 'no prod_line'}), expected model {s.model.label}, "
               f"stamps {r.stamps}, nodes {', '.join(s.namespace + '/' + n for n in PCAP_NODE_NAMES)}, "
               f"topic {s.topic_fqn}, frame {s.frame_id}, parameters {s.params_path}; no sensor is "
               "contacted", file=sys.stderr, flush=True)

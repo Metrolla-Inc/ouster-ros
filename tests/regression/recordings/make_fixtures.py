@@ -13,6 +13,7 @@ Usage: python3 tests/regression/recordings/make_fixtures.py
 from __future__ import annotations
 
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -47,6 +48,21 @@ def fixtures() -> dict[str, bytes]:
         op.nested_metadata(rec, udp_dest="192.168.1.100", firmware="2.5.3"), indent=2).encode() + b"\n"
     no_ports = {k: v for k, v in meta.items() if k not in ("udp_port_lidar", "udp_port_imu")}
     out["no-ports.json"] = json.dumps(no_ports, indent=2).encode() + b"\n"
+    # An old sensor's capture (ports inferred): LEGACY profile, IP-fragmented at MTU 1500, lidar
+    # to 49916 and IMU to 58290, one unrelated datagram, legacy metadata without ports.
+    legacy, ip_id = [], 1
+    for ts, frame in records:
+        dport = struct.unpack_from(">H", frame, 36)[0]
+        payload = frame[42:]
+        if dport == op.LIDAR_PORT:
+            payload, dport = op.legacy_lidar_packet(rec, payload), 49916
+        else:
+            legacy.append((ts, op.udp_frame(5353, bytes(60), sport=5353)))
+            dport = 58290
+        legacy += [(ts, piece) for piece in op.fragments(dport, payload, ip_id)]
+        ip_id += 1
+    pcap("legacy-fragmented.pcap", legacy)
+    out["legacy-no-ports.json"] = json.dumps(op.sample_like_metadata(rec), indent=2).encode() + b"\n"
     out["partial-current.json"] = json.dumps({"sensor_info": {"prod_line": "OS-2-128"},
                                               "config_params": {"udp_port_lidar": 7502}}).encode()
     out["not-json.json"] = b"udp_port_lidar: 7502\n"

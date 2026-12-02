@@ -389,14 +389,9 @@ def test_metadata_partial_current_format(rdir):
         rdir, {"sensor_info": {}, "config_params": {}})[0]
 
 
-@pytest.mark.parametrize("key", ["udp_port_lidar", "udp_port_imu"])
-def test_metadata_without_ports(key, rdir):
-    meta = {k: v for k, v in SDK_META.items() if k != key}
-    assert any(f"{key} is null" in p for p in meta_problems(rdir, meta))
-
-
 @pytest.mark.parametrize("value", [0, -1, 70000, "7502", True])
 def test_metadata_bad_lidar_port(value, rdir):
+    # an explicit 0 means lidar data was off: refused, not inferred
     assert any("udp_port_lidar is" in p for p in meta_problems(rdir, dict(SDK_META, udp_port_lidar=value)))
 
 
@@ -423,8 +418,8 @@ def test_current_metadata_with_lidar_off(rdir):
 
 def test_current_metadata_problems_name_its_sections(rdir):
     current = json.loads((RECORDINGS / "sdk-frame-current.json").read_text())
-    del current["config_params"]["udp_port_lidar"]
-    assert any("config_params.udp_port_lidar is null" in p for p in meta_problems(rdir, current))
+    current["config_params"]["udp_port_lidar"] = "7502"
+    assert any('config_params.udp_port_lidar is "7502"' in p for p in meta_problems(rdir, current))
 
 
 def test_metadata_too_large(rdir, monkeypatch):
@@ -584,3 +579,202 @@ def test_looping_recording_frames():
     assert stamps == sorted(stamps) and stamps[74] - stamps[0] == 100_000_000
     # pixels as recorded
     assert lidar[0][32 + 12:][:200] == rec.lidar[0][32 + 12:][:200]
+
+
+# --- ports inferred from the recording (metadata without udp_port_lidar / udp_port_imu) ---------
+
+REC = op.load()
+NO_PORTS = op.sample_like_metadata(REC)  # legacy, no ports, no profile keys: LEGACY
+LEGACY_BYTES = op.legacy_lidar_packet_bytes(REC)
+
+
+def legacy_records(lidar_port=49916, imu_port=58290, fragmented=True, extra=()):
+    """The first six recorded datagrams as an old sensor's capture (LEGACY lidar)."""
+    out, ip_id = [], 1
+    for ts, frame in SDK_RECORDS:
+        dport = struct.unpack_from(">H", frame, 36)[0]
+        payload = frame[42:]
+        if dport == op.LIDAR_PORT:
+            payload, port = op.legacy_lidar_packet(REC, payload), lidar_port
+        else:
+            port = imu_port
+        if port is None:
+            continue
+        if fragmented:
+            out += [(ts, f) for f in op.fragments(port, payload, ip_id)]
+        else:
+            out.append((ts, op.udp_frame(port, payload)))
+        ip_id += 1
+    out += [(1, op.udp_frame(p, bytes(n), sport=p)) for p, n in extra]
+    return out
+
+
+def test_packet_sizes_follow_the_sdk():
+    fmt = REC.meta["data_format"]
+    assert oe.packet_sizes(fmt)[:2] == (len(REC.lidar[0]), 48)  # RNG19_RFL8_SIG16_NIR16: 24832
+    legacy = NO_PORTS["data_format"]
+    assert oe.packet_sizes(legacy)[:2] == (LEGACY_BYTES, 48) == (24896, 48)  # 16 x 1556
+    assert oe.packet_sizes(dict(legacy, columns_per_frame=2048))[0] == 24896  # an OS2-128 2048x10
+    assert oe.packet_sizes(dict(fmt, udp_profile_lidar="RNG15_RFL8_NIR8"))[0] == 32 + 16 * (12 + 128 * 4) + 32
+    assert oe.packet_sizes(dict(fmt, udp_profile_imu="ACCEL32_GYRO32_NMEA"))[1] is None
+    assert oe.packet_sizes(dict(fmt, udp_profile_lidar="NEW_PROFILE"))[0] is None
+
+
+def test_legacy_packets_built_here_are_the_legacy_size():
+    assert all(len(op.legacy_lidar_packet(REC, p)) == LEGACY_BYTES for p in REC.lidar[:3])
+
+
+@pytest.mark.parametrize("fragmented", [True, False])
+def test_ports_inferred_from_the_recording(fragmented, rdir):
+    s = oe.parse(pair(rdir, legacy_records(fragmented=fragmented), meta=NO_PORTS))
+    r = s.recording
+    assert (r.lidar_port, r.imu_port, r.lidar_packet_bytes) == (49916, 58290, 24896)
+    assert r.ports_inferred == ("lidar", "imu") and s.data_port == 49916 and s.imu_port == 58290
+    assert s.metadata_path == "/tmp/ouster/metadata.json"
+    params = oe.contract_params(s)
+    assert (params["metadata"], params["lidar_port"], params["imu_port"]) == (
+        "/tmp/ouster/metadata.json", 49916, 58290)
+    assert r.facts["ports_inferred"]["lidar"] == 49916 and r.facts["udp_packets_to_lidar_port"] == 5
+
+
+def test_derived_metadata_adds_only_the_ports(rdir):
+    e = pair(rdir, legacy_records(), meta=NO_PORTS)
+    before = (rdir / "r.json").read_bytes()
+    derived = json.loads(oe.parse(e).recording.derived_json)
+    assert derived == dict(NO_PORTS, udp_port_lidar=49916, udp_port_imu=58290)
+    assert (rdir / "r.json").read_bytes() == before  # the mounted file is not changed
+
+
+def test_null_ports_are_inferred_too(rdir):
+    meta = dict(NO_PORTS, udp_port_lidar=None, udp_port_imu=None)
+    assert oe.parse(pair(rdir, legacy_records(), meta=meta)).recording.lidar_port == 49916
+
+
+def test_only_the_missing_port_is_inferred(rdir):
+    s = oe.parse(pair(rdir, legacy_records(imu_port=7777), meta=dict(NO_PORTS, udp_port_imu=7777)))
+    assert s.recording.ports_inferred == ("lidar",) and s.imu_port == 7777
+    assert json.loads(s.recording.derived_json)["udp_port_imu"] == 7777
+
+
+def test_no_imu_packets_means_no_imu_port(rdir):
+    s = oe.parse(pair(rdir, legacy_records(imu_port=None), meta=NO_PORTS))
+    assert s.imu_port == 0 and json.loads(s.recording.derived_json)["udp_port_imu"] == 0
+    assert "IMU none" in oe.render(s, str(VENDOR_PARAMS))
+
+
+def test_current_format_ports_go_into_config_params(rdir):
+    current = json.loads((RECORDINGS / "sdk-frame-current.json").read_text())
+    del current["config_params"]["udp_port_lidar"], current["config_params"]["udp_port_imu"]
+    s = oe.parse(pair(rdir, meta=current))  # the SDK's RNG19 frame, 7502 / 7503
+    assert (s.data_port, s.imu_port) == (7502, 7503)
+    derived = json.loads(s.recording.derived_json)
+    assert (derived["config_params"]["udp_port_lidar"], derived["config_params"]["udp_port_imu"]) == (7502, 7503)
+    assert "udp_port_lidar" not in derived
+
+
+def test_two_lidar_size_ports_refused(rdir):
+    records = legacy_records(fragmented=False, extra=[(50000, LEGACY_BYTES)])
+    problem = refused(pair(rdir, records, meta=NO_PORTS))[0]
+    assert "2 destination ports (49916, 50000)" in problem and "24896 bytes" in problem
+    assert "49916 (5 x 24896 bytes)" in problem
+
+
+def test_no_lidar_size_port_refused_naming_what_was_found(rdir):
+    meta = dict(NO_PORTS, data_format=dict(NO_PORTS["data_format"], columns_per_packet=8))
+    problem = refused(pair(rdir, legacy_records(), meta=meta))[0]
+    assert "no destination port in the recording carries datagrams of its lidar packet size (12448 bytes)" in problem
+    assert "49916 (5 x 24896 bytes)" in problem and "58290 (1 x 48 bytes)" in problem
+
+
+def test_two_imu_ports_refused(rdir):
+    problem = refused(pair(rdir, legacy_records(extra=[(9999, 48)]), meta=NO_PORTS))[0]
+    assert "2 destination ports (9999, 58290) carry datagrams of the IMU packet size (48 bytes)" in problem
+
+
+def test_inferred_data_port_must_match(rdir):
+    e = pair(rdir, legacy_records(), meta=NO_PORTS)
+    assert "carries the lidar packets (24896 bytes) to port 49916; accepted: DATA_PORT=49916" in \
+        refused(dict(e, DATA_PORT="7502"))[0]
+    assert oe.parse(dict(e, DATA_PORT="49916")).data_port == 49916
+
+
+def test_unsized_profile_without_ports_refused(rdir):
+    meta = dict(NO_PORTS, data_format=dict(NO_PORTS["data_format"], udp_profile_lidar="NEW_PROFILE"))
+    assert "cannot be inferred from the recording" in refused(pair(rdir, legacy_records(), meta=meta))[0]
+
+
+def test_unsized_profile_with_ports_still_accepted(rdir):
+    meta = dict(SDK_META, data_format=dict(SDK_META["data_format"], udp_profile_lidar="NEW_PROFILE"))
+    assert oe.parse(pair(rdir, meta=meta)).recording.ports_inferred == ()
+
+
+def test_check_json_and_run_with_inferred_ports(monkeypatch, tmp_path):
+    e = env(RECORDING_FILE=R + "legacy-fragmented.pcap", RECORDING_METADATA=R + "legacy-no-ports.json",
+            OUSTER_RUN_DIR=str(tmp_path / "run"))
+    code, out, _ = run_main(["check", "--json"], e, monkeypatch)
+    rec = json.loads(out)["recording"]
+    assert code == 0 and rec["ports_inferred"] == ["lidar", "imu"]
+    assert (rec["lidar_port"], rec["imu_port"], rec["lidar_packet_bytes"]) == (49916, 58290, 24896)
+    assert rec["derived_metadata"] == str(tmp_path / "run/metadata.json")
+    assert not (tmp_path / "run").exists()  # check writes nothing
+    calls = []
+    monkeypatch.setattr(oe.os, "execve", lambda *a: calls.append(a) or (_ for _ in ()).throw(SystemExit(0)))
+    with pytest.raises(SystemExit):
+        run_main([], e, monkeypatch)
+    derived = json.loads((tmp_path / "run/metadata.json").read_text())
+    original = json.loads((RECORDINGS / "legacy-no-ports.json").read_text())
+    assert derived == dict(original, udp_port_lidar=49916, udp_port_imu=58290)
+    assert f'metadata: "{tmp_path}/run/metadata.json"' in (tmp_path / "run/driver_params.yaml").read_text()
+
+
+def test_inference_is_bounded(rdir, monkeypatch):
+    monkeypatch.setattr(oe, "INFERENCE_DATAGRAMS", 3)
+    records = [(1, op.udp_frame(2368, bytes(16)))] * 3 + legacy_records(fragmented=False)
+    assert "no destination port" in refused(pair(rdir, records, meta=NO_PORTS))[0]
+
+
+def test_sdk_reader_reassembles_ip_fragments():
+    """The SDK's PcapReader feeds every UDP frame to its IPv4 reassembler and returns a datagram
+    only once reassembled (ouster_pcap/src/pcap.cpp, ip_reassembler.cpp): what recording playback
+    of a fragmented capture relies on (legacy 16-column packets are 24896 bytes, more than any
+    1500-byte MTU). Pinned here; the smoke test replays a fragmented capture."""
+    sdk = REPO / "ouster-ros/ouster-sdk/ouster_pcap/src"
+    pcap = (sdk / "pcap.cpp").read_text()
+    assert "reassm = (impl_->reassembler.process(" in pcap
+    assert "IPv4Reassembler2::FRAGMENTED);" in pcap
+    assert "while (!reassm) {" in pcap
+    assert "info_.dst_port = udp->dport();" in pcap
+    assert "ip_reassembler.cpp" in (sdk.parent / "CMakeLists.txt").read_text()
+    node = (REPO / "ouster-ros/src/os_pcap_node.cpp").read_text()
+    assert "packet_info.dst_port == info.config.udp_port_imu" in node
+    assert "packet_info.dst_port == info.config.udp_port_lidar" in node
+
+
+def test_legacy_packets_carry_the_recorded_pixels():
+    """Read back as the SDK reads LEGACY (parsing.cpp LEGACY_FIELD_INFO: range bits 0-19,
+    reflectivity bits 32-39, signal 48-63, near-IR 64-79; frame id in the column header at bit
+    80; status in the column footer): the same values as the recorded RNG19 packets."""
+    image = op.staggered_image(REC)
+    col = 16 + REC.height * 12 + 4
+    for packet in REC.lidar[:4]:
+        legacy = op.legacy_lidar_packet(REC, packet)
+        for c in range(REC.columns_per_packet):
+            base = c * col
+            mid, fid = struct.unpack_from("<HH", legacy, base + 8)
+            assert fid == op.frame_id(packet)
+            assert struct.unpack_from("<I", legacy, base + col - 4)[0] == 0xFFFFFFFF
+            for u in (0, 17, 127):
+                word = int.from_bytes(legacy[base + 16 + u * 12:base + 28 + u * 12], "little")
+                got = (word & 0xFFFFF, (word >> 32) & 0xFF, (word >> 48) & 0xFFFF, (word >> 64) & 0xFFFF)
+                assert got == (image["range"][u][mid], image["reflectivity"][u][mid],
+                               image["signal"][u][mid], image["near_ir"][u][mid])
+
+
+def test_fragments_reassemble_to_the_datagram():
+    payload = bytes(range(256)) * 100
+    pieces = op.fragments(49916, payload, 7)
+    assert len(pieces) == 18 and all(len(p) <= 1514 for p in pieces)
+    data = b"".join(p[34:] for p in pieces)
+    assert data[8:] == payload and struct.unpack_from("!HH", data, 2) == (49916, 8 + len(payload))
+    offsets = [struct.unpack_from("!H", p, 20)[0] for p in pieces]
+    assert offsets[0] == 0x2000 and offsets[-1] & 0x2000 == 0

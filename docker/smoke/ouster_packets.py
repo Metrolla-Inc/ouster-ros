@@ -341,3 +341,102 @@ def looping_recording(rec: Recording, frames: int, period_ns: int = 100_000_000,
 def recorded_start_s(rec: Recording) -> float:
     """The recording's first column time, in seconds (the stamps with RECORDING_STAMPS=recorded)."""
     return first_timestamp(rec) / 1e9
+
+
+# ---------------------------------------------------------------------------------------------
+# A recording shaped like an old sensor's capture (recording playback with ports inferred): the
+# LEGACY lidar profile, IP-fragmented datagrams (MTU 1500), other ports, and legacy metadata
+# without udp_port_lidar / udp_port_imu or the profile keys (an OS2-128 on firmware 1.14 writes
+# exactly the SAMPLE_LEGACY_KEYS).
+# ---------------------------------------------------------------------------------------------
+
+SAMPLE_LEGACY_KEYS = ("base_pn", "base_sn", "beam_altitude_angles", "beam_azimuth_angles",
+                      "build_date", "build_rev", "data_format", "hostname", "image_rev",
+                      "imu_to_sensor_transform", "lidar_mode", "lidar_origin_to_beam_origin_mm",
+                      "lidar_to_sensor_transform", "prod_line", "prod_pn", "prod_sn", "proto_rev",
+                      "status")
+LEGACY_COLUMN_HEADER = 16
+LEGACY_COLUMN_FOOTER = 4
+LEGACY_IMU_BYTES = 48
+
+
+def legacy_lidar_packet(rec: Recording, packet: bytes) -> bytes:
+    """The recorded RNG19_RFL8_SIG16_NIR16 packet in the LEGACY profile: per column timestamp,
+    measurement id, frame id, encoder count, then per pixel range (20 bits), reflectivity, signal
+    and near-IR, then the column status (0xFFFFFFFF valid). The same pixel values."""
+    fid = frame_id(packet)
+    ticks = 90112 // rec.width
+    out = bytearray()
+    for off in column_offsets(rec):
+        ts, mid, status = struct.unpack_from("<QHH", packet, off)
+        out += struct.pack("<QHHI", ts, mid, fid, (mid * ticks) % 90112)
+        for u in range(rec.height):
+            px = off + COLUMN_HEADER + u * PIXEL_BYTES
+            rng, refl, _, sig, nir = struct.unpack_from("<IBBHH", packet, px)
+            out += struct.pack("<IHHHH", rng & 0x7FFFF, refl, sig, nir, 0)
+        out += struct.pack("<I", 0xFFFFFFFF if status & 1 else 0)
+    return bytes(out)
+
+
+def legacy_lidar_packet_bytes(rec: Recording) -> int:
+    return rec.columns_per_packet * (LEGACY_COLUMN_HEADER + rec.height * PIXEL_BYTES
+                                     + LEGACY_COLUMN_FOOTER)
+
+
+def sample_like_metadata(rec: Recording) -> dict:
+    """The recording's metadata with only the keys a firmware 1.14 sensor writes: no UDP ports,
+    no profile keys in data_format (the SDK then takes the LEGACY profiles)."""
+    meta = {k: rec.meta[k] for k in SAMPLE_LEGACY_KEYS if k in rec.meta}
+    for k in SAMPLE_LEGACY_KEYS:
+        meta.setdefault(k, "")
+    meta["data_format"] = {k: v for k, v in rec.meta["data_format"].items()
+                           if k not in ("udp_profile_lidar", "udp_profile_imu")}
+    return meta
+
+
+def fragments(dport: int, payload: bytes, ip_id: int, sport: int = 7502, mtu: int = 1500,
+              src: str = "192.168.1.201", dst: str = "192.168.1.100") -> list[bytes]:
+    """One UDP datagram as Ethernet/IPv4 frames of at most ``mtu`` bytes of IP: the first carries
+    the UDP header (and the whole datagram's UDP length), the rest only data."""
+    def ip4(text: str) -> bytes:
+        return bytes(int(x) for x in text.split("."))
+    data = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+    step = (mtu - 20) // 8 * 8
+    out = []
+    for start in range(0, len(data), step):
+        chunk = data[start:start + step]
+        more = start + step < len(data)
+        flags = (0x2000 if more else 0) | (start // 8)
+        head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(chunk), ip_id & 0xFFFF, flags, 64,
+                           17, 0, ip4(src), ip4(dst))
+        total = sum(struct.unpack("!10H", head))
+        while total > 0xFFFF:
+            total = (total & 0xFFFF) + (total >> 16)
+        head = head[:10] + struct.pack("!H", ~total & 0xFFFF) + head[12:]
+        out.append(b"\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x00" + head + chunk)
+    return out
+
+
+def legacy_fragmented_recording(rec: Recording, frames: int, lidar_port: int = 49916,
+                                imu_port: int = 58290, period_ns: int = 100_000_000,
+                                noise_port: int | None = 5353) -> list[tuple[int, bytes]]:
+    """``looping_recording`` turned into an old sensor's capture: LEGACY lidar packets to
+    lidar_port and the IMU packets to imu_port, IP-fragmented at MTU 1500, plus one small
+    unrelated datagram per frame to noise_port."""
+    out = []
+    ip_id = 1
+    for ts, frame in looping_recording(rec, frames, period_ns):
+        ihl = (frame[14] & 0x0F) * 4
+        udp = 14 + ihl
+        dport, length = struct.unpack_from(">HH", frame, udp + 2)
+        payload = frame[udp + 8:udp + length]
+        if dport == LIDAR_PORT:
+            payload, dport = legacy_lidar_packet(rec, payload), lidar_port
+        elif dport == IMU_PORT:
+            if noise_port is not None:
+                out.append((ts, udp_frame(noise_port, bytes(60), sport=noise_port)))
+            dport = imu_port
+        for piece in fragments(dport, payload, ip_id):
+            out.append((ts, piece))
+        ip_id += 1
+    return out
