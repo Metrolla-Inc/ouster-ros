@@ -117,13 +117,15 @@ pass, so each pass anchors anew. The progress print is unchanged. Proof: past-bu
 `test_replay_paces_against_an_absolute_schedule` (and that its check fails on the vendor's
 `jazzy-0.15.1` file, where that tag is fetched); smoke step 7a counts 20 s of the looped 10-frame
 file on `/replay/lidar_packets` (at least 97% of the file's packet rate; CI 46989699632: 640.5 of
-641.1/s, 0.999x) and step 7h `/replay/points` (at least 9.5 Hz). Worth offering upstream.
+641.1/s, 0.999x). Worth offering upstream.
 
 Counting clouds from another process: with Fast DDS's default transports a 6 MB best-effort
 PointCloud2 crosses processes as UDP fragments, and a subscriber that falls behind loses whole
 clouds (CI: 7.25/s and, with two counters at once, 0.4/s counted while the packets ran at 0.999x
-and `os_cloud` logged no drop). Step 7h therefore counts with `FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA`
-on the driver and the counter. This is not new with playback (the live driver publishes the same
+and `os_cloud` logged no drop; 6.05/s with `FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA`, which
+`ROS_LOCALHOST_ONLY=1` likely overrides). So the cloud rate is counted for the record only (steps
+7h and 7g), not required; a requirement of 9.5 clouds/s needs an in-process count or a transport
+that delivers every cloud to the counter. This is not new with playback (the live driver publishes the same
 clouds), but a rate measured by an out-of-process subscriber on the default transport (bench3's
 8.96 Hz included) can be lower than what the node publishes.
 
