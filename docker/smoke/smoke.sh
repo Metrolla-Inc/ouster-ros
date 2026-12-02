@@ -425,14 +425,24 @@ cp "$REPO/docker/smoke/recording/OS-2-128-U1_v2.3.0_1024x10.pcap" "$RECDIR/sdk-f
 cp "$REPO/docker/smoke/recording/OS-2-128-U1_v2.3.0_1024x10.json" "$RECDIR/sdk-frame.json"
 cp "$REPO/tests/regression/recordings/sdk-frame.pcapng" "$RECDIR/sdk-frame.pcapng"
 LOOP_FRAMES=10
-python3 - "$HERE" "$RECDIR/loop10.pcap" "$LOOP_FRAMES" <<'PY'
+python3 - "$HERE" "$RECDIR/loop10.pcap" "$LOOP_FRAMES" "$WORK/rates.json" <<'PY'
 import json
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import ouster_packets as op
 rec = op.load()
-op.write_pcap(Path(sys.argv[2]), op.looping_recording(rec, int(sys.argv[3])))
+loop = op.looping_recording(rec, int(sys.argv[3]))
+op.write_pcap(Path(sys.argv[2]), loop)
+# 7g: the same file starting mid-frame (its first frame 46 of 64 packets), as a real capture does.
+partial = op.without_first_lidar_packets(loop, 18)
+op.write_pcap(Path(sys.argv[2]).with_name("loop10-partial-first.pcap"), partial)
+Path(sys.argv[4]).write_text(json.dumps({
+    "lidar_per_s": op.pass_rate(loop, op.LIDAR_PORT),
+    "frames_per_s": int(sys.argv[3]) / ((loop[-1][0] - loop[0][0]) / 1e9),
+    "partial_frames_per_s": int(sys.argv[3]) / ((partial[-1][0] - partial[0][0]) / 1e9),
+    "partial_complete_frames_per_s": (int(sys.argv[3]) - 1) / ((partial[-1][0] - partial[0][0]) / 1e9)}))
+print("replay rates at real time:", Path(sys.argv[4]).read_text())
 print(f"{sys.argv[2]}: {sys.argv[3]} frames of the SDK's recording, frame ids 1-{sys.argv[3]}; "
       f"recorded time from {op.recorded_start_s(rec):.3f} s")
 # An old sensor's capture (7f): LEGACY lidar profile, IP-fragmented at MTU 1500, lidar to 49916,
@@ -466,6 +476,14 @@ rec_check() {  # LABEL NETWORK check_cloud args...
     return $code
 }
 
+RATE_CMD='source /opt/ros/jazzy/setup.bash && source /opt/ros2_ws/install/setup.bash && python3 /repo/docker/smoke/count_rate.py "$@"'
+rec_rate() {  # LABEL NETWORK count_rate args...: the rates as JSON in $WORK/LABEL.rate.json
+    local label=$1 net=$2; shift 2
+    docker run --rm --network "$net" "${REC_CHECK[@]}" "$IMAGE" -c "$RATE_CMD" rate "$@" \
+        > "$WORK/$label.rate.json" || true
+    echo "$label: $(cat "$WORK/$label.rate.json")"
+}
+
 echo "== 7a. a looped 10-frame recording, RECORDING_STAMPS now (default), --network none"
 docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
     -e "RECORDING_FILE=$R/loop10.pcap" "$IMAGE" > /dev/null
@@ -491,6 +509,17 @@ else
     else
         fail "recording: cloud check failed"
     fi
+    # Pacing (past bug, docs/VENDOR_DIFF.md "Replay pacing": the vendor's relative sleeps replayed
+    # at about 0.92x real time): 20 s of the looped file at >= 97% of its packet rate, and
+    # clouds at >= 9.5 Hz.
+    rec_rate rec-rate "container:$NAME" /replay/lidar_packets /replay/points --warmup 3 --seconds 20
+    expect "recording: replay paced at real time (lidar packets >= 97% of the file's rate, clouds >= 9.5 Hz)" \
+        python3 -c '
+import json, sys
+got, want = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+packets, points, rate = got["packets_per_s"], got["points_per_s"], want["lidar_per_s"]
+print(f"lidar packets {packets}/s of {rate:.1f}/s ({packets / rate:.3f}x real time), clouds {points}/s")
+sys.exit(0 if packets / rate >= 0.97 and points >= 9.5 else 1)' "$WORK/rec-rate.rate.json" "$WORK/rates.json"
     if docker logs "$NAME" 2>&1 | grep -E "Attempting to communicate|sensor_hostname|Failed to connect" ; then
         fail "recording: the driver log mentions a sensor connection"
     else
@@ -568,6 +597,19 @@ fi
 docker rm -f "$NAME" > /dev/null 2>&1 || true
 expect "recording (inferred ports): the mounted metadata is unchanged" \
     test "$(sha256sum "$RECDIR/legacy-no-ports.json" | cut -d' ' -f1)" = "$meta_sum"
+
+echo "== 7g. a recording that starts mid-frame, looped: clouds per pass (for the record, not a requirement)"
+docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
+    -e "RECORDING_FILE=$R/loop10-partial-first.pcap" "$IMAGE" > /dev/null
+rec_rate rec-partial "container:$NAME" /replay/lidar_packets /replay/points --warmup 3 --seconds 20
+python3 -c '
+import json, sys
+got, want = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+points, every, complete = got.get("points_per_s"), want["partial_frames_per_s"], want["partial_complete_frames_per_s"]
+print(f"recording: starting mid-frame: {points} clouds/s; every frame published (the partial first "
+      f"one too) would be {every:.2f}/s, complete frames only {complete:.2f}/s")' "$WORK/rec-partial.rate.json" "$WORK/rates.json" || true
+stop_and_expect_zero recording-partial-first
+docker rm -f "$NAME" > /dev/null 2>&1 || true
 
 echo "== 7e. refusals in run mode"
 set +e

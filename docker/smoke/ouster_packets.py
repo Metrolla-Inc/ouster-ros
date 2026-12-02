@@ -440,3 +440,29 @@ def legacy_fragmented_recording(rec: Recording, frames: int, lidar_port: int = 4
             out.append((ts, piece))
         ip_id += 1
     return out
+
+
+def pass_rate(records: list[tuple[int, bytes]], port: int) -> float:
+    """Datagrams per second to ``port`` when the records are replayed in a loop at real time: the
+    count per pass over the pass's duration (first to last record; the next pass starts at once)."""
+    count = 0
+    for _ts, frame in records:
+        if struct.unpack_from(">H", frame, 12)[0] != 0x0800 or frame[23] != 17:
+            continue
+        if struct.unpack_from(">H", frame, 20)[0] & 0x1FFF:
+            continue  # later fragment
+        ihl = (frame[14] & 0x0F) * 4
+        if struct.unpack_from(">H", frame, 14 + ihl + 2)[0] == port:
+            count += 1
+    return count / ((records[-1][0] - records[0][0]) / 1e9)
+
+
+def without_first_lidar_packets(records: list[tuple[int, bytes]], drop: int) -> list[tuple[int, bytes]]:
+    """The records without the first ``drop`` lidar datagrams: a capture that starts mid-frame."""
+    out, dropped = [], 0
+    for ts, frame in records:
+        if dropped < drop and struct.unpack_from(">H", frame, 36)[0] == LIDAR_PORT:
+            dropped += 1
+            continue
+        out.append((ts, frame))
+    return out
