@@ -14,6 +14,11 @@ lifecycle (configure, activate) from the launch file. The contract uses the node
 Standard library only: it runs in the image before the driver and in the unit and regression tests
 outside the image, where there is no ROS.
 
+Recording playback (RECORDING_FILE): instead of a sensor, the node replays a classic pcap file and
+its sensor metadata from /var/lib/metrolla/recordings/ (``os_pcap_driver``: the vendor's os_pcap and
+os_cloud components in one process, PID 1 as well). Both files are checked here before anything
+starts; no sensor is contacted.
+
 Subcommands:
   run            validate, write the parameter file, exec the driver (the default)
   check [--json] validate and print what ``run`` would write and exec; nothing is started
@@ -30,7 +35,10 @@ import ipaddress
 import json
 import os
 import re
+import stat
+import struct
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Mapping
 
@@ -44,6 +52,11 @@ PACKAGE_SHARE = WORKSPACE + "/install/ouster_ros/share/ouster_ros"
 VENDOR_PARAMS = PACKAGE_SHARE + "/config/driver_params.yaml"
 DRIVER_NODE = WORKSPACE + "/install/ouster_ros/lib/ouster_ros/os_driver"
 NODE_NAME = "os_driver"
+# Recording playback: a Metrolla executable (metrolla_ouster_pcap/) that loads the vendor's
+# os_cloud and os_pcap components (built with BUILD_PCAP=ON) into one process.
+PCAP_DRIVER_NODE = WORKSPACE + "/install/metrolla_ouster_pcap/lib/metrolla_ouster_pcap/os_pcap_driver"
+PCAP_COMPONENT_LIB = WORKSPACE + "/install/ouster_ros/lib/libos_pcap_component.so"
+PCAP_NODE_NAMES = ("os_cloud", "os_pcap")
 DEFAULT_NAMESPACE = "ouster"  # driver.launch.py's ouster_ns default: topics /ouster/points ...
 DEFAULT_RUN_DIR = "/tmp/ouster"
 DEFAULT_ROS_HOME = "/tmp/ros"
@@ -77,6 +90,25 @@ REFUSED_TIME_MODES = {
     "ntp": "Ouster sensors have no NTP client; use ptp, gps (sync pulse in), sensor or host",
 }
 DEFAULT_TIME_MODE = "host"
+
+# Recording playback (RECORDING_FILE). The product mounts recordings read-only at this directory.
+RECORDINGS_DIR = "/var/lib/metrolla/recordings/"
+# Where RECORDINGS_DIR is on this machine's file system: the same path in the image; the tests
+# point it at a fixture directory.
+RECORDINGS_FS_ROOT = RECORDINGS_DIR
+RECORDING_FORMATS = ("pcap",)
+MAX_RECORDING_PATH = 255
+# RECORDING_STAMPS -> timestamp_mode of the os_cloud component (it stamps; os_pcap only paces the
+# packets by their recorded spacing).
+# now: TIME_FROM_ROS_TIME, the host clock when the scan's packets arrive (lidar_packet_handler.h:
+#      the receive time extrapolated to the scan's first column), so stamps follow the host
+#      clock, keep the recorded spacing and never go back, also across a loop.
+# recorded: TIME_FROM_INTERNAL_OSC, the packets' own column times as recorded (a loop repeats them).
+RECORDING_STAMPS = {"now": "TIME_FROM_ROS_TIME", "recorded": "TIME_FROM_INTERNAL_OSC"}
+DEFAULT_RECORDING_STAMPS = "now"
+# os_pcap prints a progress line each 1 / progress_update_freq seconds of recording time; once
+# every 100 s instead of every second.
+PROGRESS_UPDATE_FREQ = 0.01
 
 CONTRACT_SWITCH = "METROLLA_DRIVER_CONTRACT"
 CONTRACT_VERSIONS = ("1",)
@@ -144,7 +176,8 @@ def lookup_model(raw: str) -> Model | str:
 
 REQUIRED = ("LIDAR_MODEL", "SENSOR_IP")
 OPTIONAL = ("SENSOR_ID", "DATA_PORT", "DEVICE_PORT", "HOST_IP", "FRAME_ID", "POINTCLOUD_TOPIC",
-            "TIME_MODE", "PUBLISH_SCAN", "OUSTER_RUN_DIR")
+            "TIME_MODE", "PUBLISH_SCAN", "OUSTER_RUN_DIR", "RECORDING_FILE", "RECORDING_FORMAT",
+            "RECORDING_LOOP", "RECORDING_METADATA", "RECORDING_STAMPS")
 COMPAT = ("DUAL_LIDAR",)  # only false: one container per sensor
 KNOWN = REQUIRED + OPTIONAL + COMPAT
 # Names the fleets' .env files and the vendor's launch arguments use. In contract mode they are
@@ -169,7 +202,7 @@ ALIASES = {"SENSOR_MODEL": "LIDAR_MODEL", "LIDAR_TYPE": "LIDAR_MODEL", "FRAME_TO
            "POINT_CLOUD_TOPIC": "POINTCLOUD_TOPIC", "COMPUTER_IP": "HOST_IP"}
 STRICT_PREFIXES = ("OUSTER_", "LIDAR_", "SENSOR_", "DATA_", "DEVICE_", "HOST_", "TIME_", "FRAME_",
                    "POINTCLOUD_", "POINT_", "PUBLISH_", "IMU_", "UDP_", "DUAL_", "TIMESTAMP_",
-                   "PROC_", "COMPUTER_", "PARAMS_")
+                   "PROC_", "COMPUTER_", "PARAMS_", "RECORDING_")
 
 ACCEPTED = {
     "LIDAR_MODEL": "an Ouster model name such as os1-128, os0 or osdome-128 (the full list is in "
@@ -186,6 +219,12 @@ ACCEPTED = {
     "TIME_MODE": f"host, sensor, gps or ptp (default {DEFAULT_TIME_MODE})",
     "PUBLISH_SCAN": "0, false, no or off (the contract publishes no LaserScan)",
     "OUSTER_RUN_DIR": f"an absolute directory path (default {DEFAULT_RUN_DIR})",
+    "RECORDING_FILE": f"the absolute path of a classic pcap file under {RECORDINGS_DIR}",
+    "RECORDING_FORMAT": "pcap (with RECORDING_FILE)",
+    "RECORDING_LOOP": "1 (loop, the default) or 0 (play once), with RECORDING_FILE",
+    "RECORDING_METADATA": f"the absolute path of the recording's sensor metadata JSON under "
+                          f"{RECORDINGS_DIR}, with RECORDING_FILE",
+    "RECORDING_STAMPS": "now (the default) or recorded, with RECORDING_FILE",
 }
 
 _PORT_RE = re.compile(r"[1-9][0-9]{0,4}")
@@ -196,12 +235,31 @@ _SENSOR_ID_RE = re.compile(r"[a-z][a-z0-9_]{0,30}")  # metrolla-edge deployment 
 _FRAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _TOPIC_RE = re.compile(r"/?[A-Za-z][A-Za-z0-9_]*(?:/[A-Za-z][A-Za-z0-9_]*)*")
 _RUN_DIR_RE = re.compile(r"/[A-Za-z0-9_./-]*")
+_RECORDING_RE = re.compile(re.escape(RECORDINGS_DIR) + r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+
+
+@dataclass
+class Recording:
+    file: str
+    format: str
+    loop: bool
+    metadata: str
+    stamps: str
+    lidar_port: int = 0  # from the metadata
+    imu_port: int = 0
+    metadata_format: str = ""  # legacy (flat) or current
+    prod_line: str = ""
+    facts: dict = field(default_factory=dict)  # what the pcap check found
+
+    @property
+    def timestamp_mode(self) -> str:
+        return RECORDING_STAMPS[self.stamps]
 
 
 @dataclass
 class Settings:
     model: Model
-    sensor_ip: str
+    sensor_ip: str | None  # None only in recording mode
     sensor_id: str | None
     data_port: int
     host_ip: str | None  # as given, maybe with /prefix
@@ -210,10 +268,11 @@ class Settings:
     time_mode: str
     run_dir: str
     sources: dict[str, str] = field(default_factory=dict)
+    recording: Recording | None = None
 
     @property
     def imu_port(self) -> int:
-        return self.data_port + 1
+        return self.recording.imu_port if self.recording else self.data_port + 1
 
     @property
     def namespace(self) -> str:
@@ -221,7 +280,12 @@ class Settings:
 
     @property
     def node_fqn(self) -> str:
-        return self.namespace + "/" + NODE_NAME
+        """The node that publishes the point cloud."""
+        return self.namespace + "/" + (PCAP_NODE_NAMES[0] if self.recording else NODE_NAME)
+
+    @property
+    def timestamp_mode(self) -> str:
+        return self.recording.timestamp_mode if self.recording else TIME_MODES[self.time_mode]
 
     @property
     def topic_fqn(self) -> str:
@@ -241,6 +305,9 @@ class Settings:
 
     @property
     def metadata_path(self) -> str:
+        """Live: where the driver writes the sensor's metadata. Recording: the file it reads."""
+        if self.recording:
+            return self.recording.metadata
         return self.run_dir.rstrip("/") + "/metadata.json"
 
 
@@ -307,6 +374,8 @@ def parse(env: Mapping[str, str]) -> Settings:
             problems.append(f"{name} is set but empty; accepted: {ACCEPTED[name]}"
                             + ("" if name in REQUIRED else ", or unset it for the default"))
     present = {k: v for k, v in env.items() if k in KNOWN and v != ""}
+    # Recording playback: SENSOR_IP is optional then (accepted and checked, never contacted).
+    recording_mode = "RECORDING_FILE" in env
 
     # LIDAR_MODEL
     model = None
@@ -323,7 +392,7 @@ def parse(env: Mapping[str, str]) -> Settings:
 
     # SENSOR_IP
     sensor = None
-    if "SENSOR_IP" not in env:
+    if "SENSOR_IP" not in env and not recording_mode:
         problems.append("SENSOR_IP is not set; accepted: the sensor's own IPv4 address, for example "
                         "192.168.1.201 (the driver configures the sensor over HTTP at that "
                         "address and reads its calibration from it)")
@@ -344,6 +413,7 @@ def parse(env: Mapping[str, str]) -> Settings:
 
     # DATA_PORT
     data_port = DEFAULT_DATA_PORT
+    data_port_set = None  # DATA_PORT as given and valid
     value = get("DATA_PORT")
     if value:
         if not _PORT_RE.fullmatch(value) or not MIN_PORT <= int(value) <= MAX_DATA_PORT:
@@ -352,7 +422,7 @@ def parse(env: Mapping[str, str]) -> Settings:
                             f"the sensor sends lidar data to, default {DEFAULT_DATA_PORT}; IMU data "
                             "goes to DATA_PORT + 1)")
         else:
-            data_port = int(value)
+            data_port = data_port_set = int(value)
 
     # DEVICE_PORT: only the fixed HTTP port is accepted, so a uniform generator can pass it.
     value = get("DEVICE_PORT")
@@ -423,7 +493,12 @@ def parse(env: Mapping[str, str]) -> Settings:
     value = get("TIME_MODE")
     if value:
         word = value.lower()
-        if word in REFUSED_TIME_MODES:
+        if recording_mode and word != DEFAULT_TIME_MODE:
+            problems.append(f"TIME_MODE={shown(value)} is not used with RECORDING_FILE: a "
+                            "recording's stamps are chosen by RECORDING_STAMPS (now: the host "
+                            "clock, the default; recorded: the packets' time as recorded); "
+                            f"accepted: unset or {DEFAULT_TIME_MODE}")
+        elif word in REFUSED_TIME_MODES:
             problems.append(f"TIME_MODE={shown(value)} is not available: "
                             f"{REFUSED_TIME_MODES[word]}")
         elif word not in TIME_MODES:
@@ -463,6 +538,10 @@ def parse(env: Mapping[str, str]) -> Settings:
             problems.append(f"DUAL_LIDAR={shown(value)} is not supported with {CONTRACT_SWITCH}; "
                             "accepted: unset or false. Run one container per Ouster sensor")
 
+    recording = parse_recording(env, get, recording_mode, data_port_set, problems)
+    if recording is not None:
+        data_port = recording.lidar_port
+
     # Unknown variables under this image's prefixes, and the legacy names.
     for name in sorted(env):
         if name in KNOWN:
@@ -483,10 +562,382 @@ def parse(env: Mapping[str, str]) -> Settings:
 
     if problems:
         raise Refused(problems)
-    assert model is not None and sensor is not None
-    return Settings(model=model, sensor_ip=str(sensor), sensor_id=sensor_id, data_port=data_port,
-                    host_ip=host_ip, frame_id=frame_id, topic=topic, time_mode=time_mode,
-                    run_dir=run_dir, sources=sources)
+    assert model is not None and (sensor is not None or recording is not None)
+    return Settings(model=model, sensor_ip=None if sensor is None else str(sensor),
+                    sensor_id=sensor_id, data_port=data_port, host_ip=host_ip, frame_id=frame_id,
+                    topic=topic, time_mode=time_mode, run_dir=run_dir, sources=sources,
+                    recording=recording)
+
+
+# --------------------------------------------------------------------------------------------
+# Recording playback: RECORDING_FILE, RECORDING_FORMAT, RECORDING_LOOP, RECORDING_METADATA,
+# RECORDING_STAMPS. Both files are checked before the node starts, because the node itself logs a
+# file it cannot use and keeps running without data (os_pcap_node.cpp: a metadata parse error is
+# logged and ignored; packets to a port the metadata does not name are dropped with a warning).
+# --------------------------------------------------------------------------------------------
+
+
+def parse_recording(env: Mapping[str, str], get, recording_mode: bool, data_port: int | None,
+                    problems: list[str]) -> Recording | None:
+    rec_file = get("RECORDING_FILE")
+    rec_format = get("RECORDING_FORMAT")
+    rec_loop = get("RECORDING_LOOP")
+    rec_meta = get("RECORDING_METADATA")
+    rec_stamps = get("RECORDING_STAMPS")
+
+    def path_ok(name: str, value: str | None, example: str) -> bool:
+        if not value:
+            return False
+        if not _RECORDING_RE.fullmatch(value) or \
+                any(part in (".", "..") for part in value.split("/")):
+            problems.append(f"{name}={shown(value)} is not a recording path; accepted: an absolute "
+                            f"path under {RECORDINGS_DIR} of letters, digits, '_', '.', '-' and "
+                            f"'/', without '.' or '..' components, for example "
+                            f"{RECORDINGS_DIR}{example}")
+            return False
+        if len(value) > MAX_RECORDING_PATH:
+            problems.append(f"{name}={shown(value)} is {len(value)} characters long; accepted: a "
+                            f"path of at most {MAX_RECORDING_PATH} characters")
+            return False
+        return True
+
+    file_ok = path_ok("RECORDING_FILE", rec_file, "dock_west.pcap")
+
+    def without_file(name: str, value: str | None) -> bool:
+        if value and not recording_mode:
+            problems.append(f"{name}={shown(value)} is set without RECORDING_FILE; accepted: unset, "
+                            "or together with RECORDING_FILE")
+            return True
+        return False
+
+    fmt = None
+    if not without_file("RECORDING_FORMAT", rec_format):
+        if rec_format:
+            word = rec_format.lower()
+            if word == "pcapng":
+                problems.append(f"RECORDING_FORMAT={shown(rec_format)} is not supported: the driver "
+                                "reads classic pcap only; accepted: pcap. Convert on the host: "
+                                "editcap -F pcap IN.pcapng OUT.pcap")
+            elif word not in RECORDING_FORMATS:
+                problems.append(f"RECORDING_FORMAT={shown(rec_format)} is not a recording format "
+                                "this image reads; accepted: pcap (classic pcap; convert pcapng on "
+                                "the host with editcap -F pcap)")
+            else:
+                fmt = word
+        elif rec_file:
+            problems.append("RECORDING_FORMAT is not set; accepted with RECORDING_FILE: pcap")
+
+    loop = True
+    if not without_file("RECORDING_LOOP", rec_loop) and rec_loop:
+        if rec_loop not in ("0", "1"):
+            problems.append(f"RECORDING_LOOP={shown(rec_loop)} is not 1 or 0; accepted: 1 (play the "
+                            "file in a loop, the default) or 0 (play it once, then the node exits "
+                            "with 0)")
+        else:
+            loop = rec_loop == "1"
+
+    stamps = DEFAULT_RECORDING_STAMPS
+    if not without_file("RECORDING_STAMPS", rec_stamps) and rec_stamps:
+        if rec_stamps not in RECORDING_STAMPS:
+            problems.append(f"RECORDING_STAMPS={shown(rec_stamps)} is not a stamp source; accepted: "
+                            "now (the default: the host clock at replay, recorded spacing kept, "
+                            "never going back at a loop) or recorded (the packets' time as "
+                            "recorded)")
+        else:
+            stamps = rec_stamps
+
+    meta_ok = False
+    if not without_file("RECORDING_METADATA", rec_meta):
+        if rec_meta:
+            meta_ok = path_ok("RECORDING_METADATA", rec_meta, "dock_west.json")
+        elif rec_file:
+            problems.append("RECORDING_METADATA is not set; accepted with RECORDING_FILE: the "
+                            f"absolute path of the recording's sensor metadata JSON under "
+                            f"{RECORDINGS_DIR} (the file the driver wrote or the SDK saved with "
+                            "the recording)")
+
+    if not (file_ok and fmt and meta_ok):
+        return None
+    assert rec_file and rec_meta
+    recording = Recording(file=rec_file, format=fmt, loop=loop, metadata=rec_meta, stamps=stamps)
+    found = inspect_metadata(rec_meta, recording)
+    if found:
+        problems += found
+        return None
+    if data_port is not None and data_port != recording.lidar_port:
+        problems.append(f"DATA_PORT={data_port} is not the recording's lidar port: "
+                        f"RECORDING_METADATA={shown(rec_meta)} says udp_port_lidar "
+                        f"{recording.lidar_port}; accepted: DATA_PORT={recording.lidar_port} or "
+                        "unset (in recording mode the ports come from the metadata)")
+        return None
+    found, recording.facts = inspect_pcap(rec_file, recording.lidar_port)
+    if found:
+        problems += found
+        return None
+    return recording
+
+
+def _fs_path(path: str) -> str:
+    return RECORDINGS_FS_ROOT.rstrip("/") + "/" + path[len(RECORDINGS_DIR):]
+
+
+def _open_recording(name: str, path: str, what: str):
+    """(problems, open binary file) for a path under RECORDINGS_DIR."""
+    fs_path = _fs_path(path)
+    root = os.path.realpath(RECORDINGS_FS_ROOT)
+    real = os.path.realpath(fs_path)
+    if not os.path.lexists(fs_path):
+        return [f"{name} does not exist; accepted: {what} mounted at {RECORDINGS_DIR} (for "
+                "example a read-only bind mount of the host's recordings directory)"], None
+    if not real.startswith(root.rstrip("/") + "/"):
+        return [f"{name} is a link out of {RECORDINGS_DIR}; accepted: a file inside it"], None
+    try:
+        info = os.stat(real)
+    except OSError as exc:
+        return [f"{name} cannot be read ({exc.strerror}) as uid {os.getuid()}; accepted: a "
+                "regular file readable by the driver's user"], None
+    if not stat.S_ISREG(info.st_mode):
+        return [f"{name} is not a regular file; accepted: {what}"], None
+    try:
+        return [], open(real, "rb")
+    except OSError as exc:
+        return [f"{name} cannot be read ({exc.strerror}) as uid {os.getuid()}; accepted: a "
+                "regular file readable by the driver's user (for example mode 0644)"], None
+
+
+# The Ouster SDK's test for the current (non-legacy) metadata format (ouster_client/src/
+# metadata.cpp, NONLEGACY_METADATA_FIELDS): all seven sections, or none (legacy, flat). Some but
+# not all is a critical parse error there.
+CURRENT_METADATA_SECTIONS = ("sensor_info", "beam_intrinsics", "imu_intrinsics",
+                             "lidar_intrinsics", "config_params", "lidar_data_format",
+                             "calibration_status")
+MAX_METADATA_BYTES = 16 * 1024 * 1024
+
+
+def _int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def inspect_metadata(path: str, rec: Recording) -> list[str]:
+    """Problems with the metadata file (one line each, naming RECORDING_METADATA); fills the
+    recording's ports, format and product line. Checks what the SDK needs to read the packets:
+    the data format, the beam angles and the UDP ports, in the legacy or the current layout."""
+    name = f"RECORDING_METADATA={shown(path)}"
+    problems, handle = _open_recording(name, path, "the recording's sensor metadata JSON")
+    if handle is None:
+        return problems
+    with handle:
+        data = handle.read(MAX_METADATA_BYTES + 1)
+    if len(data) > MAX_METADATA_BYTES:
+        return [f"{name} is larger than {MAX_METADATA_BYTES // (1024 * 1024)} MiB; accepted: an "
+                "Ouster sensor metadata JSON file (a few hundred KiB)"]
+    try:
+        meta = json.loads(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        return [f"{name} is not UTF-8 text; accepted: an Ouster sensor metadata JSON file"]
+    except json.JSONDecodeError as exc:
+        return [f"{name} is not JSON ({exc.msg} at line {exc.lineno} column {exc.colno}); "
+                "accepted: an Ouster sensor metadata JSON file"]
+    if not isinstance(meta, dict):
+        return [f"{name} is JSON but not an object; accepted: an Ouster sensor metadata JSON file"]
+    present = [s for s in CURRENT_METADATA_SECTIONS if s in meta]
+    if present and len(present) < len(CURRENT_METADATA_SECTIONS):
+        missing = [s for s in CURRENT_METADATA_SECTIONS if s not in meta]
+        return [f"{name} has some of the current metadata format's sections but not "
+                f"{', '.join(missing)}; the Ouster SDK refuses such a file. Accepted: the legacy "
+                "(flat) format or the current one with all of "
+                + ", ".join(CURRENT_METADATA_SECTIONS)]
+    if present:
+        rec.metadata_format = "current"
+        prefix = {"cfg": "config_params.", "fmt": "lidar_data_format", "beam": "beam_intrinsics.",
+                  "info": "sensor_info."}
+        cfg, fmt = meta["config_params"], meta["lidar_data_format"]
+        beams, info = meta["beam_intrinsics"], meta["sensor_info"]
+    else:
+        rec.metadata_format = "legacy"
+        prefix = {"cfg": "", "fmt": "data_format", "beam": "", "info": ""}
+        cfg, fmt, beams, info = meta, meta.get("data_format"), meta, meta
+    out = []
+    for section, obj in (("config_params", cfg), (prefix["fmt"], fmt), ("beam_intrinsics", beams),
+                         ("sensor_info", info)):
+        if not isinstance(obj, dict):
+            out.append(f"{name} has no {section} object; accepted: an Ouster sensor metadata JSON "
+                       f"file ({rec.metadata_format} format)")
+    if out:
+        return out
+    assert isinstance(fmt, dict)
+    rows = fmt.get("pixels_per_column")
+    for key in ("pixels_per_column", "columns_per_frame", "columns_per_packet"):
+        if not _int(fmt.get(key)) or fmt[key] <= 0:
+            out.append(f"{name}: {prefix['fmt']}.{key} is {json.dumps(fmt.get(key))}; accepted: a "
+                       "positive whole number")
+    rows = rows if _int(rows) and rows > 0 else None
+    lists = [(fmt, prefix["fmt"] + ".", "pixel_shift_by_row"),
+             (beams, prefix["beam"], "beam_altitude_angles"),
+             (beams, prefix["beam"], "beam_azimuth_angles")]
+    for obj, where, key in lists:
+        value = obj.get(key)
+        if not isinstance(value, list) or not all(isinstance(v, (int, float)) and
+                                                  not isinstance(v, bool) for v in value):
+            out.append(f"{name}: {where}{key} is missing or not a list of numbers; accepted: one "
+                       "number per row (pixels_per_column)")
+        elif rows is not None and len(value) != rows:
+            out.append(f"{name}: {where}{key} has {len(value)} entries for {rows} rows "
+                       "(pixels_per_column); accepted: one per row")
+    lidar, imu = cfg.get("udp_port_lidar"), cfg.get("udp_port_imu")
+    if not _int(lidar) or not 1 <= lidar <= 65535:
+        out.append(f"{name}: {prefix['cfg']}udp_port_lidar is {json.dumps(lidar)}; accepted: the "
+                   "UDP port 1-65535 the sensor sent lidar data to (the driver replays the packets "
+                   "to that port only; 0 means lidar data was off)")
+    if not _int(imu) or not 0 <= imu <= 65535:
+        out.append(f"{name}: {prefix['cfg']}udp_port_imu is {json.dumps(imu)}; accepted: the UDP "
+                   "port 0-65535 the sensor sent IMU data to")
+    if rec.metadata_format == "current" and cfg.get("udp_dest") == "":
+        out.append(f"{name}: config_params.udp_dest is empty, which the Ouster SDK reads as lidar "
+                   "data switched off (no cloud would be published); accepted: the metadata of a "
+                   "sensor that was sending data (udp_dest set)")
+    if out:
+        return out
+    rec.lidar_port, rec.imu_port = lidar, imu
+    prod_line = info.get("prod_line")
+    rec.prod_line = prod_line if isinstance(prod_line, str) else ""
+    return []
+
+
+# The pcap reader is the SDK's PcapReader (ouster_pcap/src/pcap.cpp): libtins' FileSniffer over
+# libpcap's pcap_open_offline, which reads classic pcap in either byte order and with microsecond
+# or nanosecond timestamps (libpcap scales nanoseconds to microseconds), and reassembles IPv4
+# fragments. libpcap would read pcapng too; the contract takes classic pcap only (RECORDING_FORMAT).
+PCAP_MAGICS = {
+    b"\xd4\xc3\xb2\xa1": ("<", "microsecond"),
+    b"\xa1\xb2\xc3\xd4": (">", "microsecond"),
+    b"\x4d\x3c\xb2\xa1": ("<", "nanosecond"),
+    b"\xa1\xb2\x3c\x4d": (">", "nanosecond"),
+}
+PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
+PCAP_HEADER_BYTES = 24
+PCAP_RECORD_BYTES = 16
+LINKTYPES = {1: "Ethernet", 113: "Linux cooked capture"}  # what the SDK writes and reads back
+MAX_CAPLEN = 262144  # libpcap's largest snap length; a longer record means a damaged file
+SCAN_BYTES = 64 * 1024 * 1024  # the check reads at most this much of the file
+ENOUGH_LIDAR_PACKETS = 16  # the check stops once it has seen this many to the lidar port
+
+
+def _ip_offset(linktype: int, frame: bytes) -> int | None:
+    """Offset of the IPv4 or IPv6 header in a frame, or None."""
+    if linktype == 1:
+        if len(frame) < 14:
+            return None
+        ether_type, off = struct.unpack_from("!H", frame, 12)[0], 14
+        if ether_type == 0x8100:  # one VLAN tag
+            if len(frame) < 18:
+                return None
+            ether_type, off = struct.unpack_from("!H", frame, 16)[0], 18
+    else:  # Linux cooked capture: protocol at bytes 14-15
+        if len(frame) < 16:
+            return None
+        ether_type, off = struct.unpack_from("!H", frame, 14)[0], 16
+    return off if ether_type in (0x0800, 0x86DD) else None
+
+
+def _udp(frame: bytes, ip: int) -> tuple[int, bool] | None:
+    """(destination port, cut short) of a UDP datagram's first fragment, or None."""
+    if len(frame) < ip + 1:
+        return None
+    version = frame[ip] >> 4
+    if version == 4:
+        if len(frame) < ip + 20 or frame[ip + 9] != 17:
+            return None
+        if struct.unpack_from("!H", frame, ip + 6)[0] & 0x1FFF:
+            return None  # a later fragment: no UDP header
+        udp, total = ip + (frame[ip] & 0x0F) * 4, struct.unpack_from("!H", frame, ip + 2)[0]
+        end = ip + total
+    elif version == 6:
+        if len(frame) < ip + 40 or frame[ip + 6] != 17:
+            return None
+        udp, end = ip + 40, ip + 40 + struct.unpack_from("!H", frame, ip + 4)[0]
+    else:
+        return None
+    if len(frame) < udp + 4:
+        return None
+    return struct.unpack_from("!H", frame, udp + 2)[0], len(frame) < end
+
+
+def inspect_pcap(path: str, lidar_port: int, limit: int = SCAN_BYTES) -> tuple[list[str], dict]:
+    """Problems with the pcap (one line each, naming RECORDING_FILE) and what the check found.
+    Reads the header and the records up to `limit` bytes into the file, or until it has seen
+    ENOUGH_LIDAR_PACKETS UDP packets to the lidar port."""
+    name = f"RECORDING_FILE={shown(path)}"
+    problems, handle = _open_recording(name, path, "a classic pcap file")
+    if handle is None:
+        return problems, {}
+    with handle:
+        size = os.fstat(handle.fileno()).st_size
+        header = handle.read(PCAP_HEADER_BYTES)
+        magic = header[:4]
+        if magic == PCAPNG_MAGIC:
+            return [f"{name} is a pcapng file; the driver takes classic pcap only. Convert on the "
+                    "host: editcap -F pcap IN.pcapng OUT.pcap"], {}
+        if magic not in PCAP_MAGICS:
+            return [f"{name} is not a classic pcap file (it starts {magic.hex(' ') or 'empty'}); "
+                    "accepted: classic pcap (magic d4 c3 b2 a1, a1 b2 c3 d4, or the nanosecond "
+                    "4d 3c b2 a1, a1 b2 3c 4d). Rewrite it on the host: editcap -F pcap IN OUT"], {}
+        if len(header) < PCAP_HEADER_BYTES:
+            return [f"{name} is shorter than a pcap header ({len(header)} of {PCAP_HEADER_BYTES} "
+                    "bytes); accepted: a whole classic pcap file"], {}
+        order, resolution = PCAP_MAGICS[magic]
+        linktype = struct.unpack_from(order + "I", header, 20)[0] & 0x0FFFFFFF
+        if linktype not in LINKTYPES:
+            return [f"{name} has link type {linktype}; accepted: Ethernet (1) or Linux cooked "
+                    "capture (113) recordings. Record on the sensor's Ethernet interface "
+                    "(tcpdump -i <interface>; newer tcpdump writes type 276 for -i any)"], {}
+        ports: Counter[int] = Counter()
+        packets = to_lidar = truncated = 0
+        scanned = PCAP_HEADER_BYTES
+        damaged = None
+        while scanned < limit and to_lidar < ENOUGH_LIDAR_PACKETS:
+            record = handle.read(PCAP_RECORD_BYTES)
+            if len(record) < PCAP_RECORD_BYTES:
+                break
+            caplen = struct.unpack_from(order + "I", record, 8)[0]
+            if caplen > MAX_CAPLEN:
+                damaged = (packets + 1, caplen)
+                break
+            frame = handle.read(caplen)
+            scanned += PCAP_RECORD_BYTES + caplen
+            if len(frame) < caplen:
+                break  # a cut-off last record: the reader stops there too
+            packets += 1
+            ip = _ip_offset(linktype, frame)
+            found = None if ip is None else _udp(frame, ip)
+            if found is None:
+                continue
+            port, short = found
+            ports[port] += 1
+            if port == lidar_port:
+                to_lidar += 1
+                truncated += short
+    whole = scanned >= size
+    facts = {"byte_order": "little-endian" if order == "<" else "big-endian",
+             "timestamps": resolution, "linktype": f"{linktype} ({LINKTYPES[linktype]})",
+             "scanned_packets": packets, "scanned_whole_file": whole,
+             "udp_packets_to_lidar_port": to_lidar}
+    where = "" if whole or to_lidar else f" in its first {max(1, scanned // (1024 * 1024))} MiB"
+    if damaged:
+        return [f"{name}: record {damaged[0]} claims {damaged[1]} bytes, more than libpcap reads "
+                f"({MAX_CAPLEN}); a damaged file"], facts
+    if to_lidar == 0:
+        common = ", ".join(f"{p} ({n} packets)" for p, n in ports.most_common(5))
+        held = f"the UDP destination ports it holds: {common}" if ports else \
+            "it holds no UDP packets at all"
+        return [f"{name} has no UDP packet to the lidar port {lidar_port} that RECORDING_METADATA "
+                f"names{where} ({packets} packets read); {held}. Accepted: a recording of this "
+                "sensor's data with its own metadata"], facts
+    if truncated:
+        return [f"{name}: {truncated} of {to_lidar} packets to the lidar port {lidar_port} were "
+                "captured cut short (snap length below the packet size). Record with tcpdump -s 0"
+                ], facts
+    return [], facts
 
 
 # --------------------------------------------------------------------------------------------
@@ -516,13 +967,16 @@ SENSOR_OWN_SETTINGS = ("multipurpose_io_mode", "nmea_in_polarity", "nmea_baud_ra
 
 
 def contract_params(s: Settings) -> dict[str, object]:
-    host = s.host_ip.partition("/")[0] if s.host_ip else ""
+    # Recording mode: os_pcap and os_cloud read metadata, timestamp_mode, the frames, proc_mask
+    # and the QoS; the sensor keys are not declared by either node and are rendered for the record
+    # only (no destination, the metadata's ports).
+    host = s.host_ip.partition("/")[0] if s.host_ip and not s.recording else ""
     return {
-        "sensor_hostname": s.sensor_ip,
+        "sensor_hostname": s.sensor_ip or "",
         "udp_dest": host,  # empty: the sensor sends to the address the driver contacts it from
         "mtp_dest": "",
         "mtp_main": False,
-        "timestamp_mode": TIME_MODES[s.time_mode],
+        "timestamp_mode": s.timestamp_mode,
         "metadata": s.metadata_path,
         "lidar_port": s.data_port,
         "imu_port": s.imu_port,
@@ -544,6 +998,13 @@ def contract_params(s: Settings) -> dict[str, object]:
     }
 
 
+RECORDING_KEYS = ("pcap_file", "loop", "progress_update_freq")
+
+
+def recording_params(r: Recording) -> dict[str, object]:
+    return {"pcap_file": r.file, "loop": r.loop, "progress_update_freq": PROGRESS_UPDATE_FREQ}
+
+
 def render_params(s: Settings, source: str) -> str:
     lines = source.split("\n")
     wanted = contract_params(s)
@@ -558,8 +1019,8 @@ def render_params(s: Settings, source: str) -> str:
         if m and m["key"] in wanted:
             seen[m["key"]] = seen.get(m["key"], 0) + 1
             lines[i] = f"{m['indent']}{m['key']}: {yaml_scalar(wanted[m['key']])}"
-        elif m and m["key"] == "auto_start":
-            raise BrokenImage("driver_params.yaml already sets auto_start")
+        elif m and m["key"] in ("auto_start",) + RECORDING_KEYS:
+            raise BrokenImage(f"driver_params.yaml already sets {m['key']}")
     if node_keys != 1:
         raise BrokenImage(f"driver_params.yaml: expected '{VENDOR_NODE_KEY}' exactly once")
     missing = [k for k in wanted if seen.get(k, 0) != 1]
@@ -567,6 +1028,8 @@ def render_params(s: Settings, source: str) -> str:
         raise BrokenImage("driver_params.yaml: expected each of these exactly once: "
                           + ", ".join(missing))
     body = "\n".join(lines).rstrip("\n")
+    if s.recording:
+        return render_recording(s, body)
     header = [
         f"# Rendered from the environment by the {PROG} image ({CONTRACT_SWITCH}=1); do not edit.",
         f"# LIDAR_MODEL {s.model.label}: the driver reads the model and calibration from the "
@@ -583,6 +1046,29 @@ def render_params(s: Settings, source: str) -> str:
     return "\n".join(header) + "\n" + body + "\n" + "\n".join(footer) + "\n"
 
 
+def render_recording(s: Settings, body: str) -> str:
+    r = s.recording
+    assert r is not None
+    header = [
+        f"# Rendered from the environment by the {PROG} image ({CONTRACT_SWITCH}=1); do not edit.",
+        f"# Recording playback: no sensor is contacted. LIDAR_MODEL {s.model.label}; the "
+        f"recording's metadata says {r.prod_line or 'no prod_line'}.",
+        f"# RECORDING_FILE {r.file} ({r.format}, {'in a loop' if r.loop else 'played once'}); "
+        f"RECORDING_METADATA {r.metadata} ({r.metadata_format} format).",
+        f"# RECORDING_STAMPS {r.stamps}: timestamp_mode {r.timestamp_mode}"
+        + (" (the host clock at replay; recorded spacing kept, never going back at a loop)"
+           if r.stamps == "now" else " (the packets' time as recorded; repeats at a loop)"),
+        f"# Ports from the metadata: lidar {r.lidar_port}, IMU {r.imu_port} (the packets replayed; "
+        "no socket is opened).",
+    ]
+    footer = ["    # Added by the contract: the nodes start themselves (configure, activate), no "
+              "launch file.",
+              "    auto_start: true",
+              "    # Added by the contract for os_pcap: the recording."]
+    footer += [f"    {k}: {yaml_scalar(v)}" for k, v in recording_params(r).items()]
+    return "\n".join(header) + "\n" + body + "\n" + "\n".join(footer) + "\n"
+
+
 def read_vendor_params(path: str | None = None) -> str:
     with open(path or VENDOR_PARAMS, encoding="utf-8") as handle:
         return handle.read()
@@ -593,6 +1079,13 @@ def render(s: Settings, params_path: str | None = None) -> str:
 
 
 def node_argv(s: Settings) -> list[str]:
+    if s.recording:
+        # Two nodes in one process: their own names (os_cloud, os_pcap), the namespace for both.
+        argv = [PCAP_DRIVER_NODE, "--ros-args", "-r", f"__ns:={s.namespace}", "--params-file",
+                s.params_path]
+        if s.topic != DEFAULT_TOPIC:
+            argv += ["-r", f"points:={s.topic}"]
+        return argv
     argv = [DRIVER_NODE, "--ros-args", "-r", f"__ns:={s.namespace}", "-r", f"__node:={NODE_NAME}",
             "--params-file", s.params_path]
     if s.topic != DEFAULT_TOPIC:
@@ -601,7 +1094,16 @@ def node_argv(s: Settings) -> list[str]:
 
 
 def describe(s: Settings) -> dict:
+    r = s.recording
+    recording = None if r is None else {
+        "file": r.file, "format": r.format, "loop": r.loop, "metadata": r.metadata,
+        "metadata_format": r.metadata_format, "prod_line": r.prod_line, "stamps": r.stamps,
+        "lidar_port": r.lidar_port, "imu_port": r.imu_port, "pcap": r.facts,
+        "nodes": [s.namespace + "/" + n for n in PCAP_NODE_NAMES],
+    }
     return {
+        "mode": "recording" if r else "live",
+        "recording": recording,
         "model": s.model.label,
         "sensor_ip": s.sensor_ip,
         "data_port": s.data_port,
@@ -614,7 +1116,7 @@ def describe(s: Settings) -> dict:
         "imu_frame": s.imu_frame,
         "pointcloud_topic": s.topic_fqn,
         "time_mode": s.time_mode,
-        "timestamp_mode": TIME_MODES[s.time_mode],
+        "timestamp_mode": s.timestamp_mode,
         "node": s.node_fqn,
         "params_path": s.params_path,
         "metadata_path": s.metadata_path,
@@ -673,9 +1175,17 @@ def cmd_run(env: Mapping[str, str]) -> int:
                        f"{os.getuid()}; accepted: a writable /tmp, for example docker run "
                        "--tmpfs /tmp or compose 'tmpfs: [/tmp]' with a read-only root filesystem "
                        "(or point OUSTER_RUN_DIR and ROS_LOG_DIR at a writable volume)"])
-    print(f"{PROG}: Ouster {s.model.label} at {s.sensor_ip}, lidar port {s.data_port}, IMU port "
-          f"{s.imu_port}, node {s.node_fqn}, topic {s.topic_fqn}, frame {s.frame_id}, time "
-          f"{s.time_mode}, parameters {s.params_path}", file=sys.stderr, flush=True)
+    r = s.recording
+    if r:
+        print(f"{PROG}: recording playback of {r.file} ({'loop' if r.loop else 'once'}, metadata "
+              f"{r.metadata}, {r.prod_line or 'no prod_line'}), expected model {s.model.label}, "
+              f"stamps {r.stamps}, nodes {', '.join(s.namespace + '/' + n for n in PCAP_NODE_NAMES)}, "
+              f"topic {s.topic_fqn}, frame {s.frame_id}, parameters {s.params_path}; no sensor is "
+              "contacted", file=sys.stderr, flush=True)
+    else:
+        print(f"{PROG}: Ouster {s.model.label} at {s.sensor_ip}, lidar port {s.data_port}, IMU port "
+              f"{s.imu_port}, node {s.node_fqn}, topic {s.topic_fqn}, frame {s.frame_id}, time "
+              f"{s.time_mode}, parameters {s.params_path}", file=sys.stderr, flush=True)
     argv = node_argv(s)
     try:
         os.execve(argv[0], argv, child_env)
@@ -703,22 +1213,36 @@ def cmd_check(env: Mapping[str, str], as_json: bool) -> int:
     return EXIT_OK
 
 
-def cmd_selfcheck(params_path: str | None = None, node: str | None = None) -> int:
-    """Build-time check: every model renders against the vendor file, the node exists."""
+def cmd_selfcheck(params_path: str | None = None, node: str | None = None,
+                  pcap_node: str | None = None, pcap_lib: str | None = None) -> int:
+    """Build-time check: every model renders against the vendor file (live, and recording mode),
+    the nodes exist."""
     problems = []
     for model in MODELS.values():
         env = {CONTRACT_SWITCH: "1", "LIDAR_MODEL": model.label, "SENSOR_IP": "192.168.1.201"}
         try:
-            render(parse(env), params_path)
+            s = parse(env)
+            render(s, params_path)
+            # Recording mode without the files (they are mounted at run time).
+            s.recording = Recording(file=RECORDINGS_DIR + "selfcheck.pcap", format="pcap",
+                                    loop=True, metadata=RECORDINGS_DIR + "selfcheck.json",
+                                    stamps=DEFAULT_RECORDING_STAMPS, lidar_port=7502,
+                                    imu_port=7503, metadata_format="legacy")
+            render(s, params_path)
         except (Refused, BrokenImage, OSError) as exc:
             problems.append(f"{model.label}: {exc}")
     node = node or DRIVER_NODE
-    if not os.access(node, os.X_OK):
-        problems.append(f"driver binary missing or not executable: {node}")
+    for path in (node, pcap_node or PCAP_DRIVER_NODE):
+        if not os.access(path, os.X_OK):
+            problems.append(f"driver binary missing or not executable: {path}")
+    pcap_lib = pcap_lib or PCAP_COMPONENT_LIB
+    if not os.path.isfile(pcap_lib):
+        problems.append(f"os_pcap component missing (built without BUILD_PCAP=ON?): {pcap_lib}")
     for p in problems:
         print(f"{PROG}: selfcheck FAILED: {p}", file=sys.stderr)
     if not problems:
-        print(f"{PROG}: selfcheck ok: {len(MODELS)} model names render, {node} present")
+        print(f"{PROG}: selfcheck ok: {len(MODELS)} model names render (live and recording), "
+              f"{node}, {pcap_node or PCAP_DRIVER_NODE} and {pcap_lib} present")
     return EXIT_REFUSED if problems else EXIT_OK
 
 

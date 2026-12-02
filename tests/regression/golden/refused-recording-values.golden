@@ -1,0 +1,10 @@
+exit 1
+--- stdout
+--- stderr
+ouster-driver: refusing to start: TIME_MODE='ptp' is not used with RECORDING_FILE: a recording's stamps are chosen by RECORDING_STAMPS (now: the host clock, the default; recorded: the packets' time as recorded); accepted: unset or host
+ouster-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/../secrets/dock.pcap' is not a recording path; accepted: an absolute path under /var/lib/metrolla/recordings/ of letters, digits, '_', '.', '-' and '/', without '.' or '..' components, for example /var/lib/metrolla/recordings/dock_west.pcap
+ouster-driver: refusing to start: RECORDING_FORMAT='pcapng' is not supported: the driver reads classic pcap only; accepted: pcap. Convert on the host: editcap -F pcap IN.pcapng OUT.pcap
+ouster-driver: refusing to start: RECORDING_LOOP='yes' is not 1 or 0; accepted: 1 (play the file in a loop, the default) or 0 (play it once, then the node exits with 0)
+ouster-driver: refusing to start: RECORDING_STAMPS='sensor' is not a stamp source; accepted: now (the default: the host clock at replay, recorded spacing kept, never going back at a loop) or recorded (the packets' time as recorded)
+ouster-driver: refusing to start: RECORDING_METADATA='dock.json' is not a recording path; accepted: an absolute path under /var/lib/metrolla/recordings/ of letters, digits, '_', '.', '-' and '/', without '.' or '..' components, for example /var/lib/metrolla/recordings/dock_west.json
+ouster-driver: refusing to start: RECORDING_SPEED is not a variable this image knows (did you mean RECORDING_STAMPS?); accepted: LIDAR_MODEL, SENSOR_IP, SENSOR_ID, DATA_PORT, DEVICE_PORT, HOST_IP, FRAME_ID, POINTCLOUD_TOPIC, TIME_MODE, PUBLISH_SCAN, OUSTER_RUN_DIR, RECORDING_FILE, RECORDING_FORMAT, RECORDING_LOOP, RECORDING_METADATA, RECORDING_STAMPS, DUAL_LIDAR

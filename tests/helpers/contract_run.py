@@ -13,6 +13,9 @@ import ouster_env
 
 REPO = Path(__file__).resolve().parents[2]
 VENDOR_PARAMS = REPO / "ouster-ros/config/driver_params.yaml"
+# Seen as /var/lib/metrolla/recordings/ (RECORDING_FILE, RECORDING_METADATA); the smoke test
+# mounts the same directory there in the image.
+RECORDINGS = REPO / "tests/regression/recordings"
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -28,6 +31,7 @@ def read_env(path: Path) -> dict[str, str]:
 
 def run_main(argv: list[str], env: dict[str, str], monkeypatch) -> tuple[int, str, str]:
     monkeypatch.setattr(ouster_env, "VENDOR_PARAMS", str(VENDOR_PARAMS))
+    monkeypatch.setattr(ouster_env, "RECORDINGS_FS_ROOT", str(RECORDINGS) + "/")
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = ouster_env.main(argv, env)

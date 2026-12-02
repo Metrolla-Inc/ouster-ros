@@ -253,3 +253,91 @@ def destagger(image: list[list[int]], shifts: list[int], sign: int) -> list[list
     """Row u shifted by sign * shifts[u] columns (circular): out[u][v] = img[u][(v - s) % w]."""
     w = len(image[0])
     return [[row[(v - sign * shifts[u]) % w] for v in range(w)] for u, row in enumerate(image)]
+
+
+# ---------------------------------------------------------------------------------------------
+# Writing pcap files: recording playback (RECORDING_FILE) in the smoke test and the contract's
+# test fixtures.
+# ---------------------------------------------------------------------------------------------
+
+PCAP_MAGIC_US = 0xA1B2C3D4
+PCAP_MAGIC_NS = 0xA1B23C4D
+
+
+def read_records(path: Path) -> list[tuple[int, bytes]]:
+    """(timestamp ns, frame) of each record of a classic little-endian microsecond pcap."""
+    data = path.read_bytes()
+    if struct.unpack_from("<I", data, 0)[0] != PCAP_MAGIC_US:
+        raise ValueError(f"{path}: not a little-endian microsecond pcap")
+    out = []
+    off = 24
+    while off < len(data):
+        sec, usec, incl, _ = struct.unpack_from("<IIII", data, off)
+        out.append((sec * 1_000_000_000 + usec * 1000, data[off + 16:off + 16 + incl]))
+        off += 16 + incl
+    return out
+
+
+def write_pcap(path: Path, records: list[tuple[int, bytes]], byte_order: str = "<",
+               nanosecond: bool = False, linktype: int = 1, snaplen: int = 65535,
+               caplen: int | None = None) -> None:
+    """A classic pcap file of (timestamp ns, frame) records. ``caplen`` cuts every frame to that
+    many bytes (a capture with a short snap length)."""
+    magic = PCAP_MAGIC_NS if nanosecond else PCAP_MAGIC_US
+    out = bytearray(struct.pack(byte_order + "IHHiIII", magic, 2, 4, 0, 0, snaplen, linktype))
+    for ts, frame in records:
+        sec, frac = divmod(ts, 1_000_000_000)
+        cut = frame if caplen is None else frame[:caplen]
+        out += struct.pack(byte_order + "IIII", sec, frac if nanosecond else frac // 1000,
+                           len(cut), len(frame))
+        out += cut
+    Path(path).write_bytes(bytes(out))
+
+
+def udp_frame(dport: int, payload: bytes, sport: int = 7502, src: str = "192.168.1.201",
+              dst: str = "192.168.1.100") -> bytes:
+    """An Ethernet/IPv4/UDP frame (UDP checksum 0: not computed)."""
+    def ip4(text: str) -> bytes:
+        return bytes(int(x) for x in text.split("."))
+    udp = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+    head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0x4000, 64, 17, 0, ip4(src),
+                       ip4(dst))
+    words = struct.unpack("!10H", head)
+    total = sum(words)
+    while total > 0xFFFF:
+        total = (total & 0xFFFF) + (total >> 16)
+    head = head[:10] + struct.pack("!H", ~total & 0xFFFF) + head[12:]
+    return b"\x02\x00\x00\x00\x00\x02" + b"\x02\x00\x00\x00\x00\x01" + b"\x08\x00" + head + udp
+
+
+def looping_recording(rec: Recording, frames: int, period_ns: int = 100_000_000,
+                      base: Path = RECORDING) -> list[tuple[int, bytes]]:
+    """The recorded frame repeated ``frames`` times as pcap records: frame ids 1..frames, column,
+    IMU and record timestamps moved by period_ns per frame, pixel data as recorded. One frame
+    looped gives one cloud only (the SDK's ScanBatcher drops packets of the frame id it has just
+    finished), so playback of a loop is tested with several frames."""
+    records = read_records(Path(str(base) + ".pcap"))
+    first = first_timestamp(rec)
+    imu_first = min(struct.unpack_from("<Q", p, off)[0] for p in rec.imu for off in (0, 8, 16))
+    out = []
+    for k in range(frames):
+        shift = k * period_ns
+        for ts, frame in records:
+            ihl = (frame[14] & 0x0F) * 4
+            udp = 14 + ihl
+            dport, length = struct.unpack_from(">HH", frame, udp + 2)
+            payload = frame[udp + 8:udp + length]
+            if dport == LIDAR_PORT:
+                payload = restamp_lidar(rec, payload, k + 1, first + shift, first)
+            elif dport == IMU_PORT:
+                payload = restamp_imu(payload, imu_first + shift, imu_first)
+            new = bytearray(frame)
+            new[udp + 8:udp + length] = payload
+            struct.pack_into(">H", new, udp + 6, 0)  # UDP checksum: not computed
+            out.append((ts + shift, bytes(new)))
+    return out
+
+
+def recorded_start_s(rec: Recording) -> float:
+    """The recording's first column time, in seconds (the stamps with RECORDING_STAMPS=recorded)."""
+    return first_timestamp(rec) / 1e9
