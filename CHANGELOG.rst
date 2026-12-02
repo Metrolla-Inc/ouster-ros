@@ -16,6 +16,13 @@ Changelog
   package's ``os_pcap_driver`` runs the vendor's ``os_cloud`` and ``os_pcap`` components in one process
   (PID 1). Vendor change: ``ouster_pcap`` is linked into ``os_pcap_component`` only, so the live driver's
   linkage is unchanged (``docs/VENDOR_DIFF.md``). Legacy mode unchanged.
+* [Metrolla] Recording playback, also for ``v0.15.1-metrolla.2``: metadata without ``udp_port_lidar`` /
+  ``udp_port_imu`` (old firmware's legacy metadata) is accepted; the ports are inferred from the recording
+  (the one port carrying datagrams of the metadata's lidar packet size, the one other port with 48-byte
+  LEGACY IMU datagrams or none; ambiguity refused naming the ports and sizes) and the node reads a derived
+  copy, ``<OUSTER_RUN_DIR>/metadata.json``, with the ports added; the mounted file is not changed. An
+  explicit ``udp_port_lidar: 0`` is still refused. The check reads IP-fragmented captures (first fragments);
+  the SDK's reader reassembles them.
 * [Metrolla] Add ``sensor-tool`` to the driver image (``/usr/local/bin/sensor-tool``, ``docker/sensor_tool.py``):
   reads an Ouster sensor's address, data destination and clock source over its HTTP API and sets them
   (``probe``, ``get-net``, ``set-net``, ``set-dest``, ``set-ptp``). Tested against a fake sensor only; see

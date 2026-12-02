@@ -42,7 +42,7 @@ anything; the driver logs "Please upgrade your sensor to FW 2.4 or later" and ke
 | `RECORDING_FILE` | no | an absolute path under `/var/lib/metrolla/recordings/` (letters, digits, `_ . - /`, no `.` or `..` components, at most 255 characters), a regular file readable by the driver's uid, classic pcap | unset = live sensor | `pcap_file`; switches to recording playback (below) |
 | `RECORDING_FORMAT` | with `RECORDING_FILE` | `pcap` (any case); `pcapng` refused by name ("convert on the host: editcap -F pcap"); refused without `RECORDING_FILE` | - | a check |
 | `RECORDING_LOOP` | no | `1` or `0`; refused without `RECORDING_FILE` | `1` | `loop` true / false (`0`: one pass, then the node exits 0) |
-| `RECORDING_METADATA` | with `RECORDING_FILE` | an absolute path under the same directory, the recording's sensor metadata JSON (legacy flat or current format); refused without `RECORDING_FILE` | - | `metadata` (read; ports, model, calibration) |
+| `RECORDING_METADATA` | with `RECORDING_FILE` | an absolute path under the same directory, the recording's sensor metadata JSON (legacy flat or current format, with or without UDP ports); refused without `RECORDING_FILE` | - | `metadata` (read; ports, model, calibration); without ports: a derived copy in `OUSTER_RUN_DIR` |
 | `RECORDING_STAMPS` | no | `now` or `recorded`; refused without `RECORDING_FILE` | `now` | `timestamp_mode`: now = `TIME_FROM_ROS_TIME`, recorded = `TIME_FROM_INTERNAL_OSC` |
 
 Fixed in contract mode (the rest of the vendor's `config/driver_params.yaml` is kept as it is):
@@ -106,8 +106,30 @@ volumes:
   `reset`. `os_pcap` paces the packets by the recorded spacing (real time).
 - **Ports** come from the metadata (`udp_port_lidar`/`udp_port_imu`, top level in the legacy format,
   under `config_params` in the current one): `os_pcap` replays only the packets to those ports.
-  `DATA_PORT`, if set, must equal the metadata's lidar port (refused naming both); `DATA_PORT + 1` is
-  not used. `HOST_IP`, `DEVICE_PORT` and `SENSOR_IP` are checked as live and unused.
+  `DATA_PORT`, if set, must equal the lidar port (refused naming both); `DATA_PORT + 1` is not
+  used. `HOST_IP`, `DEVICE_PORT` and `SENSOR_IP` are checked as live and unused. An explicit
+  `udp_port_lidar: 0` means lidar data was off and is refused.
+- **Metadata without ports** (absent or `null`; old firmware writes legacy metadata without them,
+  for example an OS2-128 on 1.14): the missing ports are **inferred from the recording** and the
+  node reads a **derived copy** of the metadata, `<OUSTER_RUN_DIR>/metadata.json` (default
+  `/tmp/ouster/metadata.json`), with the ports added in the file's own format (top level, or
+  `config_params`); everything else is copied as it is and the mounted file is never changed.
+  Inference reads up to 512 UDP datagrams (within the first 64 MiB) and counts each destination
+  port's datagram sizes from the UDP header, so the first fragment of a fragmented datagram counts
+  with its whole size: the lidar port is the one port whose datagrams have the lidar packet size of
+  the metadata's data format and profile (the SDK's sizes: LEGACY `columns_per_packet x (16 +
+  pixels_per_column x 12 + 4)`, 24896 bytes for 128 x 16; other profiles 32 + `columns_per_packet x
+  (12 + pixels_per_column x pixel bytes)` + 32; without `udp_profile_lidar` the SDK takes LEGACY);
+  the IMU port is the one other port with 48-byte datagrams (the LEGACY IMU profile), or none
+  (`udp_port_imu: 0`). No such lidar port, more than one, or more than one IMU port is refused,
+  naming the ports, counts and sizes found; so is a profile this image cannot size. `check` says
+  "Ports inferred from the recording: lidar N (size S), IMU M" and the derived path;
+  `check --json` has `ports_inferred`, `lidar_packet_bytes` and `derived_metadata`.
+- **IP fragments.** A legacy 16-column packet (24896 bytes) is always fragmented at MTU 1500. The
+  SDK's pcap reader reassembles IPv4 fragments before matching ports (`ouster_pcap/src/pcap.cpp`
+  with `ip_reassembler.cpp`, pinned by `tests/unit/test_recording.py`); the check reads the first
+  fragments, which carry the UDP header. Smoke step 7f replays a fragmented LEGACY capture with
+  metadata without ports.
 - **Stamps.** `TIME_MODE` (the sensor's clock source) means nothing for a file: unset or `host` is
   accepted, anything else is refused with the pointer to `RECORDING_STAMPS`. `RECORDING_STAMPS=now`
   (default) renders `TIME_FROM_ROS_TIME`: `os_cloud` stamps each scan with the host clock when its
@@ -214,8 +236,9 @@ Recording playback is proven in CI with the SDK's OS-2-128 recording (legacy met
 proven: recordings from other models, modes and profiles (dual return, FW 3.2 IMU profile, RGB),
 current-format metadata written by a real sensor (only the converted SDK file in the unit and
 regression tests), pcaps of several GB (the check is bounded; replay speed is the SDK's), and a
-recording captured with IP fragmentation (MTU 1500: the SDK reassembles; the check reads the first
-fragments).
+real old-firmware capture (the LEGACY, fragmented, no-port case is proven with the SDK's frame
+converted to LEGACY packets; the OS2-128 firmware 1.14 2048x10 sample is for the bench). Not
+handled: IPv6 fragments (the check reads IPv4 first fragments only).
 
 
 
