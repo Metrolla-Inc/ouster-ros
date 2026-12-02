@@ -115,10 +115,12 @@ volumes:
   recorded spacing (the packets are paced by it) and never go back, also at a loop. No vendor change
   was needed for this. `recorded` renders `TIME_FROM_INTERNAL_OSC`: the packets' own column times as
   recorded (whatever clock the sensor used then: since boot, PTP, ...); they repeat at each loop.
-- **Loop.** `RECORDING_LOOP=1` restarts the file at its end. A recording of **one frame** gives
-  **one** cloud, not one per loop: the SDK's `ScanBatcher` drops packets whose frame id equals the
-  frame it has just finished (the next pass of a one-frame file is the same frame id). Any recording
-  of three or more frames loops normally. With `RECORDING_LOOP=0` the node exits 0 at the end of the
+- **Loop.** `RECORDING_LOOP=1` restarts the file at its end. A recording of **one frame** is no
+  use for playback: it gives at most **one** cloud, not one per loop, because the SDK's
+  `ScanBatcher` drops packets whose frame id equals the frame it has just finished (every later
+  pass of a one-frame file is the same frame id), and that cloud is published right after start,
+  before a subscriber may have matched (CI: none received). Recordings of three or more frames loop
+  normally (smoke: a 10-frame file). With `RECORDING_LOOP=0` the node exits 0 at the end of the
   file (`os_pcap` shuts the process down); a compose `restart: unless-stopped` would then play it
   again.
 - **Checked before start** (refused, exit 1, one line per problem, as all refusals): the paths (no

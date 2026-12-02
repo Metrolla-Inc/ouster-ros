@@ -88,7 +88,8 @@ No vendor source changes for playback: Metrolla's `metrolla_ouster_pcap` package
 directory, not under `ouster-ros/`) adds `os_pcap_driver`, which loads the vendor's `os_cloud` and
 `os_pcap` components into one process, as rclcpp_components' generated executables load one.
 Found while doing this (vendor behaviour, not changed): a one-frame recording played in a loop
-gives one cloud only (the SDK's `ScanBatcher` drops packets of the frame id it has just finished);
+gives at most one cloud, right after start (the SDK's `ScanBatcher` drops packets of the frame id it
+has just finished; in CI the subscriber received none);
 `os_pcap` starts sending on activation, so the first packets can reach `os_cloud` before it has
 subscribed (the first scan can be partial, as live). Proof: unit `test_recording.py` (CMake
 linkage), the image build in CI (amd64, arm64), smoke step 7 (playback) and steps 2-6 unchanged
