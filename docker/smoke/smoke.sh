@@ -2,7 +2,8 @@
 # Smoke tier of the Ouster driver image (TESTING.md). Needs Docker, python3 and sudo (loopback
 # addresses and the fake sensor's HTTP port 80). Usage: docker/smoke/smoke.sh IMAGE [OLD_IMAGE]
 #
-#   1. Image facts: entrypoint, command and user are what the fleets run today.
+#   1. Image facts: entrypoint, command and user are what the fleets run today; only the os_pcap
+#      component links libpcap and libtins (BUILD_PCAP=ON leaves the live driver as it was).
 #   2. Legacy mode: the fleet environments of tests/legacy/cases never reach the contract; the
 #      image's own command (ros2 launch ... driver.launch.py sensor_hostname:=192.168.1.201)
 #      publishes /ouster/points from the fake sensor's recorded packets, pixel for pixel and with
@@ -19,6 +20,14 @@
 #   6. sensor-tool (docs/sensor-tool.md) is in the image and runs with the host's own container
 #      options: a usage error is its one JSON object, and it reads the fake sensor (firmware
 #      2.5.3) over HTTP without writing to it. No real sensor is contacted.
+#   7. Recording playback (RECORDING_FILE; docs/METROLLA_DRIVER_CONTRACT.md): the container has no
+#      network (--network none; the cloud check joins its network namespace, which has only lo):
+#      a 10-frame recording made from the SDK's frame, looped, gives PointCloud2 on the contract's
+#      topic and frame past the end of the file, every pixel and point time, IMU, with host-clock
+#      stamps that keep increasing across the loop (RECORDING_STAMPS=now) or the recorded time
+#      (recorded); the SDK's one-frame recording as it is gives its cloud; RECORDING_LOOP=0 ends
+#      with exit 0 after one pass; a pcapng file and a missing RECORDING_METADATA are refused
+#      (exit 1); docker stop ends playback with exit 0.
 set -euo pipefail
 
 IMAGE=${1:?usage: smoke.sh IMAGE [OLD_IMAGE]}
@@ -51,7 +60,7 @@ stop_fake() {
 }
 cleanup() {
     stop_fake
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker rm -f "$NAME" "$NAME-check" >/dev/null 2>&1 || true
     sudo ip addr del "$SENSOR_IP/32" dev lo >/dev/null 2>&1 || true
     sudo ip addr del "$HOST_ALIAS/32" dev lo >/dev/null 2>&1 || true
     rm -rf "$WORK"
@@ -144,6 +153,15 @@ echo "$facts"
 docker image inspect "$IMAGE" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'ROS2_WS=/opt/ros2_ws' \
     || fail "ROS2_WS is not /opt/ros2_ws"
 
+# BUILD_PCAP=ON adds the pcap reader to the os_pcap component only (docs/VENDOR_DIFF.md): the
+# libraries each one needs directly (readelf NEEDED, not ldd's transitive list).
+links=$(docker run --rm --entrypoint bash "$IMAGE" -c 'cd /opt/ros2_ws/install/ouster_ros/lib && for f in libouster_ros_library.so libos_driver_component.so libos_pcap_component.so; do echo "$f: $(readelf -d "$f" | grep NEEDED | grep -oE "lib(pcap|tins)[^]]*" | sort -u | tr "\n" " ")"; done')
+echo "$links"
+expect "the live driver's libraries do not link libpcap or libtins" \
+    test -z "$(echo "$links" | grep -E '^lib(ouster_ros_library|os_driver_component)\.so: .*lib(pcap|tins)')"
+expect "the os_pcap component links libpcap and libtins" \
+    grep -qE '^libos_pcap_component\.so: .*libpcap.*libtins|^libos_pcap_component\.so: .*libtins.*libpcap' <<< "$links"
+
 # ---------------------------------------------------------------------------------------------
 echo "== 2. legacy mode"
 for case in "$REPO"/tests/legacy/cases/*.env; do
@@ -216,7 +234,8 @@ for case in "$REPO"/tests/regression/cases/*.env; do
     stem=$(basename "$case" .env)
     env_args "$case"
     set +e
-    docker run --rm "${ENV_ARGS[@]}" "$IMAGE" check > "$WORK/$stem.out" 2> "$WORK/$stem.err"
+    docker run --rm -v "$REPO/tests/regression/recordings:/var/lib/metrolla/recordings:ro" \
+        "${ENV_ARGS[@]}" "$IMAGE" check > "$WORK/$stem.out" 2> "$WORK/$stem.err"
     code=$?
     set -e
     {
@@ -394,6 +413,140 @@ import json, sys
 s = json.load(open(sys.argv[1]))
 assert s["reinits"] == 0 and s["persisted"] == 0 and not [r for r in s["requests"] if "set_config_param" in r or r.startswith(("PUT", "POST"))], s["requests"]
 ' "$WORK/tool.fake.json"
+
+# ---------------------------------------------------------------------------------------------
+echo "== 7. recording playback: no network, no sensor"
+RECDIR="$WORK/recordings"
+mkdir -p "$RECDIR"
+cp "$REPO/docker/smoke/recording/OS-2-128-U1_v2.3.0_1024x10.pcap" "$RECDIR/sdk-frame.pcap"
+cp "$REPO/docker/smoke/recording/OS-2-128-U1_v2.3.0_1024x10.json" "$RECDIR/sdk-frame.json"
+cp "$REPO/tests/regression/recordings/sdk-frame.pcapng" "$RECDIR/sdk-frame.pcapng"
+LOOP_FRAMES=10
+python3 - "$HERE" "$RECDIR/loop10.pcap" "$LOOP_FRAMES" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import ouster_packets as op
+rec = op.load()
+op.write_pcap(Path(sys.argv[2]), op.looping_recording(rec, int(sys.argv[3])))
+print(f"{sys.argv[2]}: {sys.argv[3]} frames of the SDK's recording, frame ids 1-{sys.argv[3]}; "
+      f"recorded time from {op.recorded_start_s(rec):.3f} s")
+PY
+chmod 0755 "$RECDIR"
+chmod 0644 "$RECDIR"/*
+RECORDED_FROM=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import ouster_packets as op; print(op.recorded_start_s(op.load()))' "$HERE")
+R=/var/lib/metrolla/recordings
+REC_RESTRICT=(--ipc host --user 97000:97000 --read-only --tmpfs /tmp --cap-drop ALL
+              --security-opt no-new-privileges:true -e ROS_LOCALHOST_ONLY=1 -v "$RECDIR:$R:ro")
+REC_ENV=(-e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=os2-128 -e SENSOR_ID=replay
+         -e RECORDING_FORMAT=pcap -e "RECORDING_METADATA=$R/sdk-frame.json")
+# The cloud check inside a container sharing NET's network namespace (lo only).
+REC_CHECK=(--ipc host --user 97000:97000 -e ROS_LOCALHOST_ONLY=1 --tmpfs /tmp -e ROS_HOME=/tmp/ros
+           -e ROS_LOG_DIR=/tmp/ros/log -v "$REPO:/repo:ro" --entrypoint bash)
+CHECK_CMD='source /opt/ros/jazzy/setup.bash && python3 /repo/docker/smoke/check_cloud.py "$@"'
+rec_check() {  # LABEL NETWORK check_cloud args...
+    local label=$1 net=$2; shift 2
+    set +e
+    docker run --rm --network "$net" "${REC_CHECK[@]}" "$IMAGE" -c "$CHECK_CMD" check "$@" \
+        --recording "$RECORDING" > "$WORK/$label.check.json"
+    local code=$?
+    set -e
+    cat "$WORK/$label.check.json"
+    return $code
+}
+
+echo "== 7a. a looped 10-frame recording, RECORDING_STAMPS now (default), --network none"
+docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
+    -e "RECORDING_FILE=$R/loop10.pcap" "$IMAGE" > /dev/null
+sleep 3
+if [[ "$(docker inspect -f '{{.State.Running}}' "$NAME")" != true ]]; then
+    fail "recording: driver not running (exit $(docker inspect -f '{{.State.ExitCode}}' "$NAME"))"
+    docker logs "$NAME" 2>&1 | tail -n 60
+else
+    comm=$(docker exec "$NAME" cat /proc/1/comm)
+    expect "recording: PID 1 is the playback node ($comm)" test "$comm" = os_pcap_driver
+    ifaces=$(docker exec "$NAME" ls /sys/class/net | tr '\n' ' ')
+    expect "recording: the container has no network interface but lo ($ifaces)" test "$ifaces" = "lo "
+    docker run --rm -v "$RECDIR:$R:ro" "${REC_ENV[@]}" -e "RECORDING_FILE=$R/loop10.pcap" "$IMAGE" check \
+        | sed '$d' > "$WORK/rec-expected.yaml"
+    docker exec "$NAME" cat /tmp/ouster/driver_params.yaml > "$WORK/rec-actual.yaml"
+    expect "recording: /tmp/ouster/driver_params.yaml in the container equals check's render" \
+        diff -u "$WORK/rec-expected.yaml" "$WORK/rec-actual.yaml"
+    # 25 clouds of a 10-frame file: played past its end at least once; stamps within 5 s of the
+    # clock and strictly increasing throughout, so never back at a loop.
+    if rec_check rec-now "container:$NAME" /replay/points replay_os_lidar --clouds 25 --timeout 90 \
+            --min-complete 15 --max-partial 5 --check-t --imu-topic /replay/imu --imu-frame replay_os_imu; then
+        ok "recording: /replay/points in frame replay_os_lidar past the end of a $LOOP_FRAMES-frame file, every pixel and point time, host-clock stamps increasing across the loop; /replay/imu"
+    else
+        fail "recording: cloud check failed"
+    fi
+    if docker logs "$NAME" 2>&1 | grep -E "Attempting to communicate|sensor_hostname|Failed to connect" ; then
+        fail "recording: the driver log mentions a sensor connection"
+    else
+        ok "recording: no sensor connection in the driver log"
+    fi
+    stop_and_expect_zero recording
+fi
+docker rm -f "$NAME" > /dev/null 2>&1 || true
+
+echo "== 7b. RECORDING_STAMPS recorded: the packets' own time"
+docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
+    -e "RECORDING_FILE=$R/loop10.pcap" -e RECORDING_STAMPS=recorded "$IMAGE" > /dev/null
+if rec_check rec-recorded "container:$NAME" /replay/points replay_os_lidar --clouds 8 --timeout 60 \
+        --min-complete 4 --max-partial 3 --check-t --stamps recorded --recorded-from "$RECORDED_FROM"; then
+    ok "recording: RECORDING_STAMPS=recorded stamps the clouds with the recording's time (from $RECORDED_FROM s)"
+else
+    fail "recording: RECORDING_STAMPS=recorded cloud check failed"
+fi
+stop_and_expect_zero recording-recorded
+
+echo "== 7c. the SDK's one-frame recording as it is, looped"
+# The check subscribes first, in its own empty network namespace; the driver joins it.
+docker run -d --name "$NAME-check" --network none "${REC_CHECK[@]}" "$IMAGE" -c "$CHECK_CMD" check \
+    /replay/points replay_os_lidar --clouds 1 --min-complete 1 --timeout 60 --check-t \
+    --recording "$RECORDING" > /dev/null
+sleep 5
+docker run -d --name "$NAME" --network "container:$NAME-check" "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
+    -e "RECORDING_FILE=$R/sdk-frame.pcap" "$IMAGE" > /dev/null
+code=$(docker wait "$NAME-check")
+docker logs "$NAME-check" > "$WORK/rec-one.check.json" 2>&1 || true
+cat "$WORK/rec-one.check.json"
+expect "recording: the SDK's one-frame recording gives its cloud, every pixel and point time (exit $code)" test "$code" = 0
+docker rm -f "$NAME-check" > /dev/null 2>&1 || true
+# For the record (not a requirement): how many more clouds 8 s of looping the one frame gives.
+# The SDK's ScanBatcher drops packets of the frame id it has just finished, so expected none.
+rec_check rec-one-more "container:$NAME" /replay/points replay_os_lidar --clouds 3 --timeout 8 \
+    --no-pixels > /dev/null || true
+echo "recording: clouds in 8 s more of looping the one-frame file: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["clouds"])' "$WORK/rec-one-more.check.json" 2>/dev/null || echo unknown)"
+stop_and_expect_zero recording-one-frame
+
+echo "== 7d. RECORDING_LOOP=0: one pass, then exit 0"
+set +e
+timeout 120 docker run --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
+    -e "RECORDING_FILE=$R/loop10.pcap" -e RECORDING_LOOP=0 "$IMAGE" > "$WORK/rec-once.log" 2>&1
+code=$?
+set -e
+docker rm -f "$NAME" > /dev/null 2>&1 || true
+tail -n 5 "$WORK/rec-once.log"
+expect "recording: RECORDING_LOOP=0 ends by itself with exit 0 (exit $code)" test "$code" = 0
+
+echo "== 7e. refusals in run mode"
+set +e
+docker run --rm --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
+    -e "RECORDING_FILE=$R/sdk-frame.pcapng" "$IMAGE" > /dev/null 2> "$WORK/rec-pcapng.err"
+code=$?
+set -e
+cat "$WORK/rec-pcapng.err"
+expect "recording: a pcapng file refused with exit 1 (exit $code)" test "$code" = 1
+expect "recording: the pcapng refusal names the format and the conversion" grep -q "is a pcapng file.*editcap -F pcap" "$WORK/rec-pcapng.err"
+set +e
+docker run --rm --network none "${REC_RESTRICT[@]}" -e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=os2-128 \
+    -e RECORDING_FORMAT=pcap -e "RECORDING_FILE=$R/sdk-frame.pcap" "$IMAGE" > /dev/null 2> "$WORK/rec-nometa.err"
+code=$?
+set -e
+cat "$WORK/rec-nometa.err"
+expect "recording: missing RECORDING_METADATA refused with exit 1 (exit $code)" test "$code" = 1
+expect "recording: the refusal names RECORDING_METADATA" grep -q "RECORDING_METADATA is not set" "$WORK/rec-nometa.err"
 
 if [[ $FAILED != 0 ]]; then
     for log in "$WORK"/*.driver.log; do echo "== $log"; tail -n 60 "$log"; done

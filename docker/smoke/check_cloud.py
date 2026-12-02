@@ -28,6 +28,12 @@ cloud must be complete and exact (t too with --check-t), and at least MIN_COMPLE
 must arrive. ``start_up_clouds`` lists the start-up scans' reports, ``pixels`` is the first
 complete cloud's, ``later_clouds`` the problems of the complete clouds after it.
 
+Recording playback (RECORDING_FILE): --stamps now (the default) is the check above (stamps
+within --stamp-window of this machine's clock at arrival, strictly increasing, so they never go
+back at a loop); --stamps recorded instead requires every stamp within the recording's own time
+(--recorded-from S: from S - 1 s to S + 600 s; increasing is not required, a loop repeats them).
+--min-complete N lowers the number of complete clouds required (a one-frame recording gives one).
+
 Prints a JSON report; exit 0 when every check passed, 1 otherwise.
 """
 
@@ -216,14 +222,23 @@ MAX_START_UP = 3
 MIN_COMPLETE = 2
 
 
-def compare_all(msgs: list, rec: op.Recording, check_t: bool) -> dict:
+def compare_all(msgs: list, rec: op.Recording, check_t: bool,
+                min_complete: int = MIN_COMPLETE, max_partial: int = 0) -> dict:
     """Pixel reports for every cloud (module docstring): start-up scans until the first complete
-    cloud, then complete clouds only."""
-    out: dict = {"problems": [], "start_up_clouds": [], "later_clouds": []}
+    cloud, then complete clouds only, except up to max_partial partial ones (each still exact or
+    empty column by column)."""
+    out: dict = {"problems": [], "start_up_clouds": [], "later_clouds": [], "later_partial": []}
     complete = 0
     for k, msg in enumerate(msgs):
         label = f"pixels (cloud {k + 1})"
         try:
+            if complete and len(out["later_partial"]) < max_partial:
+                rep = compare(msg, rec, check_t=False, allow_partial=True)
+                if rep.get("partial"):
+                    out["later_partial"].append({"cloud": k + 1,
+                                                 "columns_present": rep["columns_present"]})
+                    out["problems"] += [f"{label}: {p}" for p in rep["problems"]]
+                    continue
             if not complete:
                 # t of a start-up scan is relative to an imputed scan start: counted only
                 rep = compare(msg, rec, check_t=False, allow_partial=True)
@@ -244,9 +259,25 @@ def compare_all(msgs: list, rec: op.Recording, check_t: bool) -> dict:
         else:
             out["later_clouds"].append({"cloud": k + 1, "problems": rep["problems"]})
         out["problems"] += [f"{label}: {p}" for p in rep["problems"]]
-    if complete < MIN_COMPLETE:
+    if complete < min_complete:
         out["problems"].append(f"{complete} complete cloud(s) after {len(out['start_up_clouds'])} "
-                               f"start-up scan(s); at least {MIN_COMPLETE} needed")
+                               f"start-up scan(s); at least {min_complete} needed")
+    return out
+
+
+def stamp_problems(stamp: float, received: float, last: float | None, args) -> list[str]:
+    """A cloud's header stamp: near the receive time and after the previous one (--stamps now),
+    or within the recording's own time (--stamps recorded)."""
+    if args.stamps == "recorded":
+        if not args.recorded_from - 1.0 <= stamp <= args.recorded_from + 600.0:
+            return [f"stamp {stamp:.3f} is not within the recording's time (from "
+                    f"{args.recorded_from:.3f} s)"]
+        return []
+    out = []
+    if abs(stamp - received) > args.stamp_window:
+        out.append(f"stamp {stamp:.3f} is {stamp - received:+.3f} s from the receive time")
+    if last is not None and stamp <= last:
+        out.append(f"stamp {stamp:.6f} not after the previous {last:.6f}")
     return out
 
 
@@ -264,6 +295,13 @@ def main() -> int:
     ap.add_argument("--imu-topic", default="", help="also check sensor_msgs/Imu on this topic")
     ap.add_argument("--imu-frame", default="os_imu")
     ap.add_argument("--imus", type=int, default=5)
+    ap.add_argument("--min-complete", type=int, default=MIN_COMPLETE)
+    ap.add_argument("--max-partial", type=int, default=0,
+                    help="partial clouds tolerated after the first complete one (recording "
+                         "playback: packets pass between two nodes on best-effort topics)")
+    ap.add_argument("--stamps", choices=("now", "recorded"), default="now")
+    ap.add_argument("--recorded-from", type=float, default=0.0,
+                    help="with --stamps recorded: the recording's first column time, seconds")
     args = ap.parse_args()
 
     import rclpy
@@ -303,19 +341,17 @@ def main() -> int:
         if (m.height, m.width) != (rec.height, rec.width):
             report["problems"].append(f"cloud {m.height}x{m.width}, expected organized "
                                       f"{rec.height}x{rec.width}")
-        if abs(stamp - received) > args.stamp_window:
-            report["problems"].append(f"stamp {stamp:.3f} is {stamp - received:+.3f} s from the "
-                                      "receive time")
-        if last is not None and stamp <= last:
-            report["problems"].append(f"stamp {stamp:.6f} not after the previous {last:.6f}")
+        report["problems"] += stamp_problems(stamp, received, last, args)
         last = stamp
     report["cloud_list"] = clouds
     if got and not args.no_pixels:
-        pixels = compare_all([m for _, m in got], rec, args.check_t)
+        pixels = compare_all([m for _, m in got], rec, args.check_t, args.min_complete,
+                             args.max_partial)
         report["problems"] += pixels.pop("problems")
         report.update(pixels)
     if args.imu_topic:
-        imu = check_imu(imus, rec, args.imu_frame, args.stamp_window)
+        imu = check_imu(imus, rec, args.imu_frame,
+                        args.stamp_window if args.stamps == "now" else float("inf"))
         imu["topic"] = args.imu_topic
         if len(imus) < args.imus:
             imu["problems"].append(f"received {len(imus)} of {args.imus} IMU messages")

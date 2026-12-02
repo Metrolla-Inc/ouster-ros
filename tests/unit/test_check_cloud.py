@@ -180,3 +180,36 @@ def test_at_least_two_complete_clouds_and_few_start_up_scans():
     assert out["problems"] == ["1 complete cloud(s) after 2 start-up scan(s); at least 2 needed"]
     out = cc.compare_all([head] * 4 + [good, good], REC, True)
     assert any("more than 3 partial clouds" in p for p in out["problems"])
+
+
+def test_recording_playback_options_min_complete_and_max_partial():
+    good = build(REC, times=TIMES)
+    head = build(REC, times=TIMES, missing=range(272, 1024))
+    # a one-frame recording gives one cloud: --min-complete 1
+    assert cc.compare_all([good], REC, True, min_complete=1)["problems"] == []
+    assert cc.compare_all([good], REC, True)["problems"]
+    # partial clouds after the first complete one: tolerated up to max_partial, still exact
+    out = cc.compare_all([good, head, good, head], REC, True, max_partial=2)
+    assert out["problems"] == [] and [p["cloud"] for p in out["later_partial"]] == [2, 4]
+    out = cc.compare_all([good, head, head, good], REC, True, max_partial=1)
+    assert any(p.startswith("pixels (cloud 3): ") for p in out["problems"])
+    tampered = build(REC, tamper=(100, "reflectivity", 255), missing=range(272, 1024))
+    out = cc.compare_all([good, tampered, good], REC, True, max_partial=1)
+    assert any(p.startswith("pixels (cloud 2): ") for p in out["problems"])
+
+
+@dataclass
+class Args:
+    stamps: str = "now"
+    stamp_window: float = 5.0
+    recorded_from: float = 0.0
+
+
+def test_stamp_rules_now_and_recorded():
+    now = Args()
+    assert cc.stamp_problems(100.0, 100.5, 99.9, now) == []
+    assert cc.stamp_problems(100.0, 106.0, None, now)  # too far from the receive time
+    assert cc.stamp_problems(100.0, 100.0, 100.0, now)  # not after the previous: back at a loop
+    rec = Args(stamps="recorded", recorded_from=765.7)
+    assert cc.stamp_problems(765.8, 1.8e9, 766.5, rec) == []  # going back at a loop is fine
+    assert cc.stamp_problems(1.8e9, 1.8e9, None, rec)  # host time is not the recorded time
