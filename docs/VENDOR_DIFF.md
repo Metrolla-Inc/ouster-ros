@@ -67,6 +67,34 @@ needed**: 0.15.1's `~OusterDriver` is unchanged and `~OusterSensor` still stops 
 after the derived members are gone. It merged without conflict; the past-bug test still checks it
 and the smoke test still stops the driver five times under load.
 
+## Recording playback (`BUILD_PCAP=ON`, `v0.15.1-metrolla.2`)
+
+A third vendor change, build only, in its own commit. The contract's recording playback
+(docs/METROLLA_DRIVER_CONTRACT.md) needs the vendor's `os_pcap` component, which
+`ouster-ros/CMakeLists.txt` builds only with `BUILD_PCAP` (default OFF; the image now passes
+`-DBUILD_PCAP=ON`). The vendor's file then also appends `ouster_pcap` to `OUSTER_TARGET_LINKS`,
+which is linked into `ouster_ros_library`, the shared library every component, the live
+`os_driver` included, links: the live driver would carry the SDK's pcap reader and depend on
+libpcap and libtins at run time although it never reads a file. Changed: `ouster_pcap` is no
+longer appended to `OUSTER_TARGET_LINKS`; `target_link_libraries(os_pcap_component ouster_pcap)`
+inside the `BUILD_PCAP` block links it into the pcap component only (the vendor's lines are kept
+as a comment). With this, `ouster_ros_library` and `os_driver` are built and linked exactly as
+without `BUILD_PCAP` (the SDK's `ouster_client` does not depend on the option; `ouster_pcap` is a
+separate static target). Why not take the vendor's linkage: no reason to change the live binary
+for a feature it does not use, and legacy mode (the fleets' path) stays as built before. Worth
+offering upstream (the vendor's own `os_pcap_component` is the only user).
+
+No vendor source changes for playback: Metrolla's `metrolla_ouster_pcap` package (its own
+directory, not under `ouster-ros/`) adds `os_pcap_driver`, which loads the vendor's `os_cloud` and
+`os_pcap` components into one process, as rclcpp_components' generated executables load one.
+Found while doing this (vendor behaviour, not changed): a one-frame recording played in a loop
+gives one cloud only (the SDK's `ScanBatcher` drops packets of the frame id it has just finished);
+`os_pcap` starts sending on activation, so the first packets can reach `os_cloud` before it has
+subscribed (the first scan can be partial, as live). Proof: unit `test_recording.py` (CMake
+linkage), the image build in CI (amd64, arm64), smoke step 7 (playback) and steps 2-6 unchanged
+(live and legacy); smoke step 1 checks the direct dependencies (`readelf -d`, NEEDED) that `libouster_ros_library.so` and
+`libos_driver_component.so` link neither libpcap nor libtins and `libos_pcap_component.so` links both.
+
 ## Differences that can change output or the sensor
 
 Each item says what changed, who it affects (legacy = the image's own command, `ros2 launch ...

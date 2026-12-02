@@ -4,6 +4,18 @@ Changelog
 
 [unreleased]
 ============
+* [Metrolla] Recording playback in the driver contract, for ``v0.15.1-metrolla.2``: with
+  ``RECORDING_FILE`` (a classic pcap under ``/var/lib/metrolla/recordings/``), ``RECORDING_FORMAT=pcap``
+  and ``RECORDING_METADATA`` (the sensor metadata JSON, legacy or current format) the image replays the
+  recording instead of contacting a sensor: same namespace, topics, remap and frames as live,
+  ``RECORDING_LOOP`` (``1`` default, ``0`` plays once and exits 0), ``RECORDING_STAMPS`` (``now`` default:
+  host-clock stamps, never going back at a loop; ``recorded``: the packets' time). Ports come from the
+  metadata; ``DATA_PORT`` must match it; ``SENSOR_IP`` is optional; ``TIME_MODE`` other than ``host`` is
+  refused. The files are checked before start (pcapng refused by name, the pcap must hold UDP to the
+  metadata's lidar port). The image is built with ``BUILD_PCAP=ON``; the new ``metrolla_ouster_pcap``
+  package's ``os_pcap_driver`` runs the vendor's ``os_cloud`` and ``os_pcap`` components in one process
+  (PID 1). Vendor change: ``ouster_pcap`` is linked into ``os_pcap_component`` only, so the live driver's
+  linkage is unchanged (``docs/VENDOR_DIFF.md``). Legacy mode unchanged.
 * [Metrolla] Add ``sensor-tool`` to the driver image (``/usr/local/bin/sensor-tool``, ``docker/sensor_tool.py``):
   reads an Ouster sensor's address, data destination and clock source over its HTTP API and sets them
   (``probe``, ``get-net``, ``set-net``, ``set-dest``, ``set-ptp``). Tested against a fake sensor only; see

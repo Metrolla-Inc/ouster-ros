@@ -28,7 +28,7 @@ anything; the driver logs "Please upgrade your sensor to FW 2.4 or later" and ke
 | Variable | Required | Accepted | Default | Becomes |
 |---|---|---|---|---|
 | `LIDAR_MODEL` | yes | `os0`, `os1`, `os2`, `osdome`, or with the channel count `os0-32`, `os0-64`, `os0-128`, `os1-32`, `os1-64`, `os1-128`, `os2-32`, `os2-64`, `os2-128`, `osdome-32`, `osdome-64`, `osdome-128`; any case, optional `ouster-` prefix, `-` and `_` ignored (so Ouster's own `OS-1-128`, `OS-DOME-128` work) | - | logged and written in the rendered file; the driver reads the actual model and calibration from the sensor |
-| `SENSOR_IP` | yes | the sensor's IPv4 address (no hostname) | - | `sensor_hostname` |
+| `SENSOR_IP` | yes (no with `RECORDING_FILE`) | the sensor's IPv4 address (no hostname) | - | `sensor_hostname` (recording: checked, unused) |
 | `SENSOR_ID` | no | `[a-z][a-z0-9_]{0,30}`, no `__` | none | ROS namespace `/<SENSOR_ID>` (default `/ouster`), and the prefix of every frame |
 | `DATA_PORT` | no | 1024-65534 | `7502` | `lidar_port`; `imu_port` is `DATA_PORT + 1` (default 7503) |
 | `DEVICE_PORT` | no | `80` only | `80` | nothing: the SDK always uses the sensor's HTTP API on port 80 |
@@ -39,6 +39,11 @@ anything; the driver logs "Please upgrade your sensor to FW 2.4 or later" and ke
 | `PUBLISH_SCAN` | no | false values only | false | - |
 | `OUSTER_RUN_DIR` | no | absolute path | `/tmp/ouster` | where `driver_params.yaml` and `metadata.json` are written |
 | `DUAL_LIDAR` | no | false values only (empty = false) | false | - (one container per sensor) |
+| `RECORDING_FILE` | no | an absolute path under `/var/lib/metrolla/recordings/` (letters, digits, `_ . - /`, no `.` or `..` components, at most 255 characters), a regular file readable by the driver's uid, classic pcap | unset = live sensor | `pcap_file`; switches to recording playback (below) |
+| `RECORDING_FORMAT` | with `RECORDING_FILE` | `pcap` (any case); `pcapng` refused by name ("convert on the host: editcap -F pcap"); refused without `RECORDING_FILE` | - | a check |
+| `RECORDING_LOOP` | no | `1` or `0`; refused without `RECORDING_FILE` | `1` | `loop` true / false (`0`: one pass, then the node exits 0) |
+| `RECORDING_METADATA` | with `RECORDING_FILE` | an absolute path under the same directory, the recording's sensor metadata JSON (legacy flat or current format); refused without `RECORDING_FILE` | - | `metadata` (read; ports, model, calibration) |
+| `RECORDING_STAMPS` | no | `now` or `recorded`; refused without `RECORDING_FILE` | `now` | `timestamp_mode`: now = `TIME_FROM_ROS_TIME`, recorded = `TIME_FROM_INTERNAL_OSC` |
 
 Fixed in contract mode (the rest of the vendor's `config/driver_params.yaml` is kept as it is):
 the sensor's time-sync wiring is left as the sensor has it (`multipurpose_io_mode`,
@@ -69,6 +74,72 @@ contract name. Other variables (`ROS_*`, `RMW_*`, ...) pass through to the node.
 
 Commands with the switch on: none (or the image's default command) = run; `check` prints the
 rendered file and the exec line; `check --json` the same as JSON; any other command is refused.
+
+## Recording playback
+
+With `RECORDING_FILE` the image replays a recording instead of a sensor: same namespace, topic
+(and `POINTCLOUD_TOPIC` remap), frames (`SENSOR_ID`, `FRAME_ID`), `proc_mask`, QoS and parameter
+file as live; **no sensor is contacted** (smoke: the container runs with `--network none`).
+
+```yaml
+environment:
+  METROLLA_DRIVER_CONTRACT: "1"
+  LIDAR_MODEL: os1-128
+  SENSOR_ID: <sensors[].id>
+  RECORDING_FILE: /var/lib/metrolla/recordings/dock_west.pcap
+  RECORDING_FORMAT: pcap
+  RECORDING_METADATA: /var/lib/metrolla/recordings/dock_west.json
+  RECORDING_LOOP: "1"            # optional, default 1
+  RECORDING_STAMPS: now          # optional, default now
+volumes:
+  - /var/lib/metrolla/recordings:/var/lib/metrolla/recordings:ro
+# no network needed: network_mode none works (host is fine too: nothing is opened)
+```
+
+- **What runs.** `/opt/ros2_ws/install/metrolla_ouster_pcap/lib/metrolla_ouster_pcap/os_pcap_driver`,
+  PID 1, with the rendered parameter file and `-r __ns:=/<SENSOR_ID or ouster>` (and the `points`
+  remap). It loads the vendor's `os_cloud` and `os_pcap` components (the image is built with
+  `BUILD_PCAP=ON`) into one process, as the vendor's `replay_pcap.launch.xml` composes them with a
+  launch file. Nodes: `/<ns>/os_cloud` (publishes `points`, `imu`, `telemetry`, the static TF) and
+  `/<ns>/os_pcap` (reads the file, publishes `metadata`, serves `get_metadata`, and passes the
+  packets to `os_cloud` on `lidar_packets` and `imu_packets`). No `get_config`, `set_config`,
+  `reset`. `os_pcap` paces the packets by the recorded spacing (real time).
+- **Ports** come from the metadata (`udp_port_lidar`/`udp_port_imu`, top level in the legacy format,
+  under `config_params` in the current one): `os_pcap` replays only the packets to those ports.
+  `DATA_PORT`, if set, must equal the metadata's lidar port (refused naming both); `DATA_PORT + 1` is
+  not used. `HOST_IP`, `DEVICE_PORT` and `SENSOR_IP` are checked as live and unused.
+- **Stamps.** `TIME_MODE` (the sensor's clock source) means nothing for a file: unset or `host` is
+  accepted, anything else is refused with the pointer to `RECORDING_STAMPS`. `RECORDING_STAMPS=now`
+  (default) renders `TIME_FROM_ROS_TIME`: `os_cloud` stamps each scan with the host clock when its
+  packets arrive (the same rule as live `TIME_MODE=host`), so stamps follow the host clock, keep the
+  recorded spacing (the packets are paced by it) and never go back, also at a loop. No vendor change
+  was needed for this. `recorded` renders `TIME_FROM_INTERNAL_OSC`: the packets' own column times as
+  recorded (whatever clock the sensor used then: since boot, PTP, ...); they repeat at each loop.
+- **Loop.** `RECORDING_LOOP=1` restarts the file at its end. A recording of **one frame** gives
+  **one** cloud, not one per loop: the SDK's `ScanBatcher` drops packets whose frame id equals the
+  frame it has just finished (the next pass of a one-frame file is the same frame id). Any recording
+  of three or more frames loops normally. With `RECORDING_LOOP=0` the node exits 0 at the end of the
+  file (`os_pcap` shuts the process down); a compose `restart: unless-stopped` would then play it
+  again.
+- **Checked before start** (refused, exit 1, one line per problem, as all refusals): the paths (no
+  link out of the directory), the metadata (JSON object; legacy or all seven sections of the
+  current format, which is the SDK's own test; `pixels_per_column`, `columns_per_frame`,
+  `columns_per_packet`; one `pixel_shift_by_row`, `beam_altitude_angles`, `beam_azimuth_angles`
+  entry per row; `udp_port_lidar` 1-65535, `udp_port_imu` 0-65535; in the current format a
+  non-empty `udp_dest`, without which the SDK switches lidar data off), then the pcap: classic pcap
+  in either byte order with microsecond or nanosecond timestamps (all four are read by the SDK's
+  reader, libtins over libpcap, which scales nanoseconds); pcapng (`0a0d0d0a`) refused by name, any
+  other start refused; link type Ethernet (1, also with one VLAN tag) or Linux cooked capture (113);
+  at least one UDP packet (IPv4 or IPv6, first fragments) to the metadata's lidar port, else refused
+  naming the ports found; no such packet cut short by the snap length. The scan reads at most 64 MiB
+  and stops after 16 lidar packets. Not checked: that the packets' size fits the metadata's profile,
+  the full SDK parse of the metadata (the node logs a parse error and publishes nothing).
+- **`check` / `check --json`** show it: the header of the rendered file says recording playback,
+  the file, format, loop, metadata (and its format), stamps and ports; `--json` has `"mode":
+  "recording"` and a `recording` object (`file`, `format`, `loop`, `metadata`, `metadata_format`,
+  `prod_line`, `stamps`, `lidar_port`, `imu_port`, `pcap` facts, `nodes`); the exec line is
+  `os_pcap_driver`. Live `--json` has `"mode": "live"`, `"recording": null`.
+- The files must be readable by uid 97000 (mode 0644 and a 0755 directory on the host).
 
 ## How it runs
 
@@ -123,6 +194,10 @@ to protected in `os_sensor_node.h`). Before, SIGTERM while packets arrived could
 (exit 139 in the smoke test, intermittently). The vendor's `ros2` head has the same destructor;
 worth reporting upstream. It affects legacy mode too, only at shutdown.
 
+A third, build only (recording playback): `ouster-ros/CMakeLists.txt` links the SDK's
+`ouster_pcap` into `os_pcap_component` only instead of into `ouster_ros_library`, so the image's
+`BUILD_PCAP=ON` leaves the live `os_driver` linked as before (docs/VENDOR_DIFF.md).
+
 ## Release tags
 
 `v<vendor version>-metrolla.<n>`: the first from this vendor base is `v0.15.1-metrolla.1`. The
@@ -131,6 +206,16 @@ commit, and never over an existing image tag; any other `v*` tag is refused. `v1
 fleets' image until they are repinned after a bench run with a real sensor.
 
 ## Not proven (needs hardware)
+
+Recording playback is proven in CI with the SDK's OS-2-128 recording (legacy metadata, firmware
+2.3.0) and a 10-frame file built from it, on amd64 only (the arm64 image is built, not run). Not
+proven: recordings from other models, modes and profiles (dual return, FW 3.2 IMU profile, RGB),
+current-format metadata written by a real sensor (only the converted SDK file in the unit and
+regression tests), pcaps of several GB (the check is bounded; replay speed is the SDK's), and a
+recording captured with IP fragmentation (MTU 1500: the SDK reassembles; the check reads the first
+fragments).
+
+
 
 Certification needs a real sensor. Proven in CI only against a fake sensor that replays a real
 OS-2-128 recording (recorded on firmware 2.3.0, from the Ouster SDK's test data), reports firmware
