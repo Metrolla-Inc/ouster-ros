@@ -476,15 +476,17 @@ rec_check() {  # LABEL NETWORK check_cloud args...
     return $code
 }
 
+RATE_ENV=()
 RATE_CMD='source /opt/ros/jazzy/setup.bash && source /opt/ros2_ws/install/setup.bash && python3 /repo/docker/smoke/count_rate.py "$@"'
 rec_rate() {  # LABEL NETWORK PACKET_TOPIC POINTS_TOPIC: rates as JSON in $WORK/LABEL.rate.json
     # Two counters at once, one per topic and process (count_rate.py).
+    # RATE_ENV: extra docker run arguments for both counters (the Fast DDS transport of 7h).
     local label=$1 net=$2 packets=$3 points=$4
-    docker run --rm --network "$net" "${REC_CHECK[@]}" "$IMAGE" -c "$RATE_CMD" rate --packets "$packets" \
-        > "$WORK/$label.packets.json" &
+    docker run --rm --network "$net" "${REC_CHECK[@]}" "${RATE_ENV[@]}" "$IMAGE" -c "$RATE_CMD" rate \
+        --packets "$packets" > "$WORK/$label.packets.json" &
     local pid=$!
-    docker run --rm --network "$net" "${REC_CHECK[@]}" "$IMAGE" -c "$RATE_CMD" rate --points "$points" \
-        > "$WORK/$label.points.json" || true
+    docker run --rm --network "$net" "${REC_CHECK[@]}" "${RATE_ENV[@]}" "$IMAGE" -c "$RATE_CMD" rate \
+        --points "$points" > "$WORK/$label.points.json" || true
     wait "$pid" || true
     python3 -c 'import json, sys; print(json.dumps({**json.load(open(sys.argv[1])), **json.load(open(sys.argv[2]))}))' \
         "$WORK/$label.packets.json" "$WORK/$label.points.json" > "$WORK/$label.rate.json" || true
@@ -517,16 +519,17 @@ else
         fail "recording: cloud check failed"
     fi
     # Pacing (past bug, docs/VENDOR_DIFF.md "Replay pacing": the vendor's relative sleeps replayed
-    # at about 0.92x real time): 20 s of the looped file at >= 97% of its packet rate, and
-    # clouds at >= 9.5 Hz.
+    # at about 0.92x real time): 20 s of the looped file at >= 97% of its packet rate, with the
+    # product's own transport. The clouds counted here are for the record: a separate process
+    # loses most 6 MB best-effort clouds on Fast DDS's default transports (7h counts them).
     rec_rate rec-rate "container:$NAME" /replay/lidar_packets /replay/points
-    expect "recording: replay paced at real time (lidar packets >= 97% of the file's rate, clouds >= 9.5 Hz)" \
+    expect "recording: replay paced at real time (lidar packets >= 97% of the file's rate)" \
         python3 -c '
 import json, sys
 got, want = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 packets, points, rate = got["packets_per_s"], got["points_per_s"], want["lidar_per_s"]
-print(f"lidar packets {packets}/s of {rate:.1f}/s ({packets / rate:.3f}x real time), clouds {points}/s")
-sys.exit(0 if packets / rate >= 0.97 and points >= 9.5 else 1)' "$WORK/rec-rate.rate.json" "$WORK/rates.json"
+print(f"lidar packets {packets}/s of {rate:.1f}/s ({packets / rate:.3f}x real time); clouds received by another process {points}/s (not required here)")
+sys.exit(0 if packets / rate >= 0.97 else 1)' "$WORK/rec-rate.rate.json" "$WORK/rates.json"
     if docker logs "$NAME" 2>&1 | grep -E "Attempting to communicate|sensor_hostname|Failed to connect" ; then
         fail "recording: the driver log mentions a sensor connection"
     else
@@ -605,8 +608,28 @@ docker rm -f "$NAME" > /dev/null 2>&1 || true
 expect "recording (inferred ports): the mounted metadata is unchanged" \
     test "$(sha256sum "$RECDIR/legacy-no-ports.json" | cut -d' ' -f1)" = "$meta_sum"
 
+# 7h and 7g count clouds as published: the driver and the counters use Fast DDS's LARGE_DATA
+# builtin transports (shared memory and TCP for large samples instead of UDP fragments), so the
+# counting process receives every 6 MB cloud. Only for counting; the product's transport is not set.
+LARGE=(-e FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA)
+echo "== 7h. clouds at the file's frame rate (counted with the LARGE_DATA transport)"
+docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" "${LARGE[@]}" \
+    -e "RECORDING_FILE=$R/loop10.pcap" "$IMAGE" > /dev/null
+RATE_ENV=("${LARGE[@]}")
+rec_rate rec-large "container:$NAME" /replay/lidar_packets /replay/points
+expect "recording: a cloud for every frame (clouds >= 9.5 Hz of the file's 10.0, lidar packets >= 97%)" \
+    python3 -c '
+import json, sys
+got, want = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+packets, points, rate, frames = got["packets_per_s"], got["points_per_s"], want["lidar_per_s"], want["frames_per_s"]
+gaps = got.get("stamp_gaps_s")
+print(f"lidar packets {packets}/s of {rate:.1f}/s ({packets / rate:.3f}x), clouds {points}/s of {frames:.2f} frames/s, stamp gaps {gaps}")
+sys.exit(0 if packets / rate >= 0.97 and points >= 9.5 else 1)' "$WORK/rec-large.rate.json" "$WORK/rates.json"
+stop_and_expect_zero recording-large-data
+docker rm -f "$NAME" > /dev/null 2>&1 || true
+
 echo "== 7g. a recording that starts mid-frame, looped: clouds per pass (for the record, not a requirement)"
-docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" \
+docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" "${LARGE[@]}" \
     -e "RECORDING_FILE=$R/loop10-partial-first.pcap" "$IMAGE" > /dev/null
 rec_rate rec-partial "container:$NAME" /replay/lidar_packets /replay/points
 python3 -c '
@@ -617,6 +640,7 @@ print(f"recording: starting mid-frame: {points} clouds/s; every frame published 
       f"one too) would be {every:.2f}/s, complete frames only {complete:.2f}/s")' "$WORK/rec-partial.rate.json" "$WORK/rates.json" || true
 stop_and_expect_zero recording-partial-first
 docker rm -f "$NAME" > /dev/null 2>&1 || true
+RATE_ENV=()
 
 echo "== 7e. refusals in run mode"
 set +e

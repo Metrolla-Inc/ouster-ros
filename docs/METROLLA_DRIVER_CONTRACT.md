@@ -166,6 +166,10 @@ volumes:
   `prod_line`, `stamps`, `lidar_port`, `imu_port`, `pcap` facts, `nodes`); the exec line is
   `os_pcap_driver`. Live `--json` has `"mode": "live"`, `"recording": null`.
 - The files must be readable by uid 97000 (mode 0644 and a 0755 directory on the host).
+- Consumers in other processes: a 1024x128 cloud is about 6 MB and is published best effort, as
+  live. On Fast DDS's default transports it crosses processes as UDP fragments and a subscriber
+  that falls behind loses whole clouds (seen in CI). Measure cloud rates with
+  `FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA` (or a tuned profile) on both sides, not on the default.
 
 ## How it runs
 
