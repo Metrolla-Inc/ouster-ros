@@ -204,3 +204,77 @@ def test_the_pacing_check_fails_on_the_vendor_code():
         pytest.skip("vendor tag jazzy-0.15.1 not fetched")
     assert "std::this_thread::sleep_for(dt);" in vendor.stdout
     assert check_replay_pacing(vendor.stdout) != []
+
+
+def ros_time_stamps(arrivals: list[tuple[int, list[float]]], columns: int, col_s: float,
+                    monotonic: bool) -> list[float]:
+    """The vendor's TIME_FROM_ROS_TIME rule (lidar_packet_handler.h, lidar_handler_ros_time),
+    modelled: frames of (frame id, packet arrival times), packet i holding columns 16 i .. 16 i +
+    15 of a `columns`-wide frame (a partial frame lists its last packets only). A scan ends on its
+    own last packet (complete) or on the next frame's first packet; its stamp is the frame time
+    set when the previous scan ended, and the next frame time is the ending packet's arrival minus
+    its first column's offset."""
+    per_packet = 16
+    stamps, frame_ts, last = [], None, None
+    packets = []
+    for fid, times in arrivals:
+        first_col = columns - per_packet * len(times)
+        packets += [(fid, first_col + per_packet * k, t) for k, t in enumerate(times)]
+    current, seen = None, 0
+    for fid, col, t in packets:
+        if frame_ts is None:
+            frame_ts = t - col * col_s
+        ended = False
+        if current is not None and fid != current:  # the next frame's first packet ends the scan
+            ended, seen = True, 0
+        current, seen = fid, seen + 1
+        if seen == columns // per_packet:  # complete on its own last packet
+            ended, seen, current = True, 0, None
+        if ended:
+            stamp = frame_ts
+            if monotonic and last is not None and stamp <= last:
+                stamp = last + 1e-6
+            stamps.append(stamp)
+            last = stamp
+            frame_ts = t - col * col_s
+    return stamps
+
+
+def test_ros_time_stamps_repeat_after_a_partial_frame_without_the_guard():
+    """Bug (vendor, found on bench3 with a recording starting mid-frame): at every loop pass two
+    consecutive cloud stamps were equal or went back. Modelled with exact arrival times: the
+    partial frame is ended by the next frame's first packet (that frame's true start), the next
+    complete frame by its own last packet (the start of the frame just ended)."""
+    col_s, cols = 0.1 / 1024, 1024
+    frames, t = [], 0.0
+    frames.append((1, [t + (cols - 16 * 46 + 16 * k) * col_s for k in range(46)]))  # partial
+    for fid in range(2, 6):
+        t = (fid - 1) * 0.1
+        frames.append((fid, [t + 16 * k * col_s for k in range(64)]))
+    vendor = ros_time_stamps(frames, cols, col_s, monotonic=False)
+    steps = [b - a for a, b in zip(vendor, vendor[1:])]
+    assert any(step <= 0 for step in steps), steps
+    fixed = ros_time_stamps(frames, cols, col_s, monotonic=True)
+    assert all(b > a for a, b in zip(fixed, fixed[1:]))
+
+
+def check_monotonic_guard(source: str) -> list[str]:
+    m = re.search(r"bool lidar_handler_ros_time\((.*?)\n    \}\n", source, re.S)
+    if not m:
+        return ["no lidar_handler_ros_time"]
+    body = re.sub(r"//[^\n]*", "", m.group(1))
+    if "if (monotonic_stamps_)" not in body or "*last_msg_ts_ + rclcpp::Duration(0, 1000)" not in body:
+        return ["lidar_handler_ros_time has no monotonic guard"]
+    return []
+
+
+def test_ros_time_stamps_have_the_monotonic_guard():
+    assert check_monotonic_guard((REPO / "ouster-ros/src/lidar_packet_handler.h").read_text()) == []
+
+
+def test_the_guard_check_fails_on_the_vendor_code():
+    text = (REPO / "ouster-ros/src/lidar_packet_handler.h").read_text()
+    vendor = re.sub(r"\n        // Metrolla \(docs/VENDOR_DIFF.md, \"Monotonic stamps\".*?\n        \}\n",
+                    "\n", text, flags=re.S)
+    assert vendor != text
+    assert check_monotonic_guard(vendor) != []
