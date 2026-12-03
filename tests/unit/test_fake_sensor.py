@@ -206,6 +206,40 @@ def test_fake_sensor_from_3_1_serves_the_staged_config_api(fake_fw):
     assert any(r.startswith("POST /api/v1/sensor/config?staging=true&reinit=true") for r in data["requests"])
 
 
+@pytest.mark.parametrize("fake_fw", ["2.5.3", "3.1.0"], indirect=True)
+def test_fake_sensor_takes_the_three_timestamp_modes_and_no_other(fake_fw):
+    """Both configuration APIs: each of the SDK's three modes is staged, made active and reported;
+    another value is answered 400 and nothing is staged."""
+    base, _, _ = fake_fw
+    staging = "v3.1.0" in json.loads(get(base, "api/v1/system/firmware"))["fw"]
+
+    def stage(mode):
+        if staging:
+            post(base, "api/v1/sensor/config?staging=true&reinit=false&persist=false", {"timestamp_mode": mode})
+            return post(base, "api/v1/sensor/config?staging=true&reinit=true&persist=false", {})
+        active = json.loads(get(base, "api/v1/sensor/config"))
+        blob = urllib.parse.quote(json.dumps({**active, "timestamp_mode": mode}, separators=(",", ":")), safe="")
+        get(base, "api/v1/sensor/cmd/set_config_param?args=.+" + blob)
+        return get(base, "api/v1/sensor/cmd/reinitialize")
+
+    def mode_now():
+        return json.loads(get(base, "api/v1/sensor/config"))["timestamp_mode"]
+
+    assert mode_now() == "TIME_FROM_INTERNAL_OSC"
+    for mode in ("TIME_FROM_PTP_1588", "TIME_FROM_SYNC_PULSE_IN", "TIME_FROM_INTERNAL_OSC", "TIME_FROM_PTP_1588"):
+        stage(mode)
+        assert mode_now() == mode == json.loads(get(base, "api/v1/sensor/metadata"))["config_params"]["timestamp_mode"]
+    for other in ("TIME_FROM_ROS_TIME", "UNKNOWN", "", 3):
+        with pytest.raises(urllib.error.HTTPError) as info:
+            stage(other)
+        assert info.value.code == 400 and mode_now() == "TIME_FROM_PTP_1588"
+    if not staging:
+        with pytest.raises(urllib.error.HTTPError) as info:
+            get(base, "api/v1/sensor/cmd/set_config_param?args=timestamp_mode+TIME_FROM_GPS")
+        assert info.value.code == 400
+        assert json.loads(get(base, "api/v1/sensor/cmd/get_config_param?args=staged"))["timestamp_mode"] == "TIME_FROM_PTP_1588"
+
+
 @pytest.mark.parametrize("fake_fw", ["3.0.1"], indirect=True)
 def test_fake_sensor_3_0_has_no_user_data(fake_fw):
     base, _, _ = fake_fw
