@@ -7,6 +7,7 @@
     sensor-tool set-dest --ip A --dest-ip H --data-port P [--dry-run] [--verify-timeout S] --driver-stopped
     sensor-tool set-ptp  --ip A --transport L2|UDPv4 --domain N --delay-mechanism E2E|P2P --timescale UTC|TAI
                          [--profile 1588v2] [--clock-source ptp] [--dry-run] [--verify-timeout S] --driver-stopped
+    sensor-tool set-time --ip A --source internal|sync-pulse|ptp [--model M] [--dry-run] [--verify-timeout S] --driver-stopped
 
 It prints exactly one JSON object, also for a usage error, and exits 0 (reported, set, unchanged),
 2 (changes: a dry run that would change the sensor), 1 (refused, failed, no-answer), 3 (unsupported)
@@ -48,6 +49,29 @@ at ouster-ros/ouster-sdk (directories ouster_sensor/src and ouster_client/src):
   so for an automatic destination).
 - The IMU port is the data port plus one: this repository's driver contract, docker/ouster_env.py
   ("the IMU port is DATA_PORT + 1").
+
+**set-time** (not a command of interface version 1; proposed for version 2) sets the clock
+source and nothing else, so that a clock source this unit changed can be put back from the unit:
+
+- The clock source is the configuration key `timestamp_mode`. `--source internal` is
+  `TIME_FROM_INTERNAL_OSC`, `sync-pulse` is `TIME_FROM_SYNC_PULSE_IN`, `ptp` is
+  `TIME_FROM_PTP_1588`: the three values the SDK has for a sensor (types.cpp:46-50; the fourth
+  name there, `UNKNOWN`, is the SDK's word for "not said" and is never written). They are the
+  names `get-net` reports as `ptp.clock_source`, and set-time's answer has the same key
+  (`changed: ["ptp.clock_source"]`).
+- It is written exactly as set-ptp writes it: the active parameters with `timestamp_mode`
+  changed, staged whole, then `reinitialize`, then `save_config_params` (set_config, above). So
+  the sensor restarts its measurement once, and the new source is kept over a power cycle.
+- Nothing else is written: not the PTP profile (`--source ptp` leaves transport and delay
+  mechanism to set-ptp, and says so in `warnings`), not the destination.
+- A sensor whose configuration has no `timestamp_mode` is `unsupported` and nothing is sent: what
+  cannot be read is not written.
+- What `TIME_FROM_SYNC_PULSE_IN` needs on the sensor's connector (a pulse, and the
+  `sync_pulse_in_polarity` and `nmea_*` keys the SDK writes, types.cpp:539-559) is not read or
+  set here.
+- The driver of this image sets `timestamp_mode` itself at every start when its `TIME_MODE` is
+  `sensor`, `gps` or `ptp` (docker/ouster_env.py, TIME_MODES), and leaves it alone with `host`.
+  A source set here lasts until such a start.
 
 **Firmware 3.1 and later is not spoken here.** For those the SDK reads and writes the
 configuration through `api/v1/sensor/config` (GET, and POST with `staging`, `reinit` and
@@ -394,6 +418,7 @@ PTP_PROFILE = "api/v1/time/ptp/profile"  # the manual, as recalled
 WRITES = (SET_PARAM, REINITIALIZE, SAVE, OVERRIDE, PTP_PROFILE)  # every path this tool writes
 # SDK types.cpp:46-50, TIMESTAMP_MODE_STRINGS
 CLOCK = {"TIME_FROM_INTERNAL_OSC": "internal", "TIME_FROM_SYNC_PULSE_IN": "sync-pulse", "TIME_FROM_PTP_1588": "ptp"}
+MODE = {source: mode for mode, source in CLOCK.items()}  # set-time's --source -> the timestamp_mode written
 SETTABLE = ("udp_dest", "udp_ip", "udp_port_lidar", "udp_port_imu", "timestamp_mode")  # SDK types.cpp:460-490
 # The firmware's PTP profiles: (the interface's profile name, transport, delay mechanism). Every one
 # is taken to be domain 0. From the manual as recalled; "default-l2-relaxed" from its name alone.
@@ -689,11 +714,73 @@ def set_net(run: Run) -> None:
                + ". There is no restart call here: if the sensor needs one to take the address, power-cycle it")
 
 
+# ---- Ouster: the clock source alone (set-time; not in interface version 1) ----------------------------
+
+
+def set_time(run: Run) -> None:
+    """The clock source alone: timestamp_mode, written as set-ptp writes it. Nothing else is changed."""
+    args, ip = run.args, run.args.ip
+    wanted = {"clock_source": args.source}
+    run.out["identity"], state = read_all(run, ip)
+    if state["ptp"]["clock_source"] is None:
+        whole(run, "ptp.clock_source", state, "its configuration shows no timestamp_mode, and what cannot be read is not written")
+    if args.source == "ptp":
+        run.warn("the PTP profile (transport, delay mechanism) is set-ptp's; set-time only makes PTP the clock source")
+    settle(run, "ptp", wanted, state)
+    Writer(run).configure(ip, state["dest"]["_active"], {"timestamp_mode": MODE[args.source]})
+    after, good = await_state(time.monotonic() + args.verify_timeout, reader(run, ip), lambda s: not differing("ptp", wanted, s["ptp"]))
+    finish(run, "ptp", wanted, after, good, ip if after is not None else None)
+
+
+def parse_set_time(argv: list) -> argparse.Namespace:
+    """set-time's arguments: the common ones of interface version 1, and the source."""
+    parser = _Parser(prog="sensor-tool set-time", add_help=False, allow_abbrev=False)
+    parser.add_argument("--ip", type=ipv4, required=True)
+    parser.add_argument("--model", default="")
+    parser.add_argument("--dev-port", type=number(1, 65535), default=None)
+    parser.add_argument("--timeout", type=seconds, default=5.0)
+    parser.add_argument("--driver-stopped", action="store_true")
+    parser.add_argument("--source", choices=tuple(MODE), required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--verify-timeout", type=seconds, default=60.0)
+    args = parser.parse_args(argv)
+    args.command, args.writes = "set-time", not args.dry_run
+    return args
+
+
+def run_set_time(argv: list, sessions: Sessions, stdout=None) -> int:
+    """run_tool for set-time, which is not a command of interface version 1: the same answer, the same rules."""
+    out = blank(VENDOR)
+    out["command"] = "set-time"
+    try:
+        args = parse_set_time(argv)
+        out["ip"] = args.ip
+        if args.writes and not args.driver_stopped:
+            raise Stop("refused", "set-time writes to the sensor and needs --driver-stopped; nothing was sent")
+        set_time(Run(args, out, sessions))
+        raise RuntimeError("the command ended without an outcome")
+    except Stop as stop:
+        out["outcome"], out["message"] = stop.outcome, stop.message
+    except NoAnswer as exc:  # after a change was sent, silence is "not read back", not "nothing there"
+        out["outcome"], out["message"] = "unverified" if out.get("_wrote") else "no-answer", str(exc)
+    except Exception as exc:  # noqa: BLE001 - the answer is always one JSON object
+        out["outcome"] = "unverified" if out.get("_wrote") else "failed"
+        out["message"] = f"{type(exc).__name__}: {exc}"
+    out.pop("_wrote", None)
+    out["exit_code"], out["sessions"] = EXIT[out["outcome"]], sessions.report()
+    print(json.dumps(out), file=stdout or sys.stdout, flush=True)
+    return out["exit_code"]
+
+
 HANDLERS = {"probe": probe, "get-net": get_net, "set-net": set_net, "set-dest": set_dest, "set-ptp": set_ptp}
 
 
 def main(argv=None, stdout=None) -> int:
-    return run_tool(argv, VENDOR, Sessions(("http",)), HANDLERS, None, stdout)
+    words = list(sys.argv[1:] if argv is None else argv)
+    sessions = Sessions(("http",))
+    if words[:1] == ["set-time"]:
+        return run_set_time(words[1:], sessions, stdout)
+    return run_tool(words, VENDOR, sessions, HANDLERS, None, stdout)
 
 
 if __name__ == "__main__":
