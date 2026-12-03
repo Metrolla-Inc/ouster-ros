@@ -47,9 +47,12 @@ RUN if [ ! -f "${ROS2_WS}/src/ouster-ros/ouster-sdk/CMakeLists.txt" ]; then \
         exit 1; \
     fi
 
-# 6. Build using the requested format
+# 6. Build using the requested format. BUILD_PCAP=ON adds the vendor's os_pcap component (with the
+#    SDK's pcap reader, libpcap-dev and libtins-dev above) for the contract's recording playback,
+#    run by metrolla_ouster_pcap's os_pcap_driver; the live os_driver is linked as without it
+#    (ouster-ros/CMakeLists.txt, docs/VENDOR_DIFF.md).
 RUN source /opt/ros/jazzy/setup.bash && \
-    colcon build --executor sequential --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+    colcon build --executor sequential --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_PCAP=ON
 
 # Metrolla driver contract, opt-in (METROLLA_DRIVER_CONTRACT=1, docs/METROLLA_DRIVER_CONTRACT.md):
 # the scripts, and a build-time check that the vendor parameter file still renders and the node

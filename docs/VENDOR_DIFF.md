@@ -67,6 +67,97 @@ needed**: 0.15.1's `~OusterDriver` is unchanged and `~OusterSensor` still stops 
 after the derived members are gone. It merged without conflict; the past-bug test still checks it
 and the smoke test still stops the driver five times under load.
 
+## Recording playback (`BUILD_PCAP=ON`, `v0.15.1-metrolla.2`)
+
+A third vendor change, build only, in its own commit. The contract's recording playback
+(docs/METROLLA_DRIVER_CONTRACT.md) needs the vendor's `os_pcap` component, which
+`ouster-ros/CMakeLists.txt` builds only with `BUILD_PCAP` (default OFF; the image now passes
+`-DBUILD_PCAP=ON`). The vendor's file then also appends `ouster_pcap` to `OUSTER_TARGET_LINKS`,
+which is linked into `ouster_ros_library`, the shared library every component, the live
+`os_driver` included, links: the live driver would carry the SDK's pcap reader and depend on
+libpcap and libtins at run time although it never reads a file. Changed: `ouster_pcap` is no
+longer appended to `OUSTER_TARGET_LINKS`; `target_link_libraries(os_pcap_component ouster_pcap)`
+inside the `BUILD_PCAP` block links it into the pcap component only (the vendor's lines are kept
+as a comment). With this, `ouster_ros_library` and `os_driver` are built and linked exactly as
+without `BUILD_PCAP` (the SDK's `ouster_client` does not depend on the option; `ouster_pcap` is a
+separate static target). Why not take the vendor's linkage: no reason to change the live binary
+for a feature it does not use, and legacy mode (the fleets' path) stays as built before. Worth
+offering upstream (the vendor's own `os_pcap_component` is the only user).
+
+No vendor source changes for playback: Metrolla's `metrolla_ouster_pcap` package (its own
+directory, not under `ouster-ros/`) adds `os_pcap_driver`, which loads the vendor's `os_cloud` and
+`os_pcap` components into one process, as rclcpp_components' generated executables load one.
+Found while doing this (vendor behaviour, not changed): a one-frame recording played in a loop
+gives at most one cloud, right after start (the SDK's `ScanBatcher` drops packets of the frame id it
+has just finished; in CI the subscriber received none);
+`os_pcap` starts sending on activation, so the first packets can reach `os_cloud` before it has
+subscribed (the first scan can be partial, as live). Proof: unit `test_recording.py` (CMake
+linkage), the image build in CI (amd64, arm64), smoke step 7 (playback) and steps 2-6 unchanged
+(live and legacy); smoke step 1 checks the direct dependencies (`readelf -d`, NEEDED) that `libouster_ros_library.so` and
+`libos_driver_component.so` link neither libpcap nor libtins and `libos_pcap_component.so` links both.
+
+## Replay pacing (`os_pcap_node.cpp`, `v0.15.1-metrolla.2`)
+
+A fourth vendor change, in its own commit: recording playback replayed slower than real time.
+The vendor's `read_packets` slept, after each packet, the recorded gap to the next one minus the
+time spent publishing: `sleep_for((curr_ts - prev_ts) - (end - start))`. Every sleep overslept by
+tens of microseconds (the scheduler's wake-up latency) and nothing made up for it, so the error
+added up packet by packet: on bench3 an OS2-128 2048x10 recording (complete capture: 1,280 lidar
+datagrams/s, 128 per frame, 10.08 frames/s) replayed at about 0.92x real time
+(`/west/lidar_packets` 1,181.8/s, `/west/imu` 92.15/s, the same ratio, so pacing and not drops;
+`/west/points` 8.96 Hz). Reproduced on this machine with the two pacing loops alone: 1,400
+packets 714 us apart took 1.078 s with the vendor's sleeps (0.93x) and 0.9997 s with the fix.
+
+Changed: each pass of the file is paced against an absolute schedule, anchored at its first
+packet (`wall0 = steady_clock::now()`, `file0` = the first packet's time), and each next packet
+is published at `sleep_until(wall0 + (ts - file0))`, so oversleeping one packet shortens the wait
+for the next. A schedule more than 1 s late (a stall) or a packet time going back re-anchors at the
+current packet instead of publishing the backlog in a burst. `read_packets` runs once per loop
+pass, so each pass anchors anew. The progress print is unchanged. Proof: past-bug test
+`test_replay_paces_against_an_absolute_schedule` (and that its check fails on the vendor's
+`jazzy-0.15.1` file, where that tag is fetched); smoke step 7a counts 20 s of the looped 10-frame
+file on `/replay/lidar_packets` (at least 97% of the file's packet rate; CI 46989699632: 640.5 of
+641.1/s, 0.999x). Worth offering upstream.
+
+Counting clouds from another process: with Fast DDS's default transports a 6 MB best-effort
+PointCloud2 crosses processes as UDP fragments, and a subscriber that falls behind loses whole
+clouds (CI: 7.25/s and, with two counters at once, 0.4/s counted while the packets ran at 0.999x
+and `os_cloud` logged no drop; 6.05/s with `FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA`, which
+`ROS_LOCALHOST_ONLY=1` likely overrides). So the cloud rate is counted for the record only (steps
+7h and 7g), not required; a requirement of 9.5 clouds/s needs an in-process count or a transport
+that delivers every cloud to the counter. This is not new with playback (the live driver publishes the same
+clouds), but a rate measured by an out-of-process subscriber on the default transport (bench3's
+8.96 Hz included) can be lower than what the node publishes.
+
+## Monotonic stamps (`lidar_packet_handler.h`, `os_cloud_node.cpp`, `v0.15.1-metrolla.2`)
+
+A fifth vendor change, in its own commit, active only when the new `os_cloud` parameter
+`metrolla_monotonic_stamps` is true; the contract sets it for recording playback with
+`RECORDING_STAMPS=now` only. Live mode, legacy mode and `RECORDING_STAMPS=recorded` do not set it,
+and the live `os_driver` and `os_image` nodes create their handlers without it (default false),
+so they are unchanged.
+
+The bug: with `TIME_FROM_ROS_TIME` (`lidar_handler_ros_time`) a cloud's stamp is the frame time
+set when the previous scan ended, from the packet that ended it: its arrival minus its first
+column's offset. A scan ended by the next frame's first packet (a partial frame) gives that
+frame's start; a scan ended by its own last packet (a complete frame) gives the start of the scan
+just ended, so stamps run one frame behind. After a partial frame the two rules meet: the frame
+after it is stamped with its own start, the one after that with the same start plus the arrival
+jitter, which can be zero or negative. A recording that starts mid-frame does this at every loop
+pass: bench3 (OS2-128 2048x10, first frame 46 of 128 packets, about 11 s per pass) saw 2
+non-increasing steps in 287 clouds; CI saw a smallest step of -0.0 s (46996431091). A live sensor
+gives such partial frames only at start-up or after lost packets.
+
+Changed: with the parameter, a stamp that is not after the previous one becomes the previous one
+plus 1 us (`lidar_handler_ros_time`). The two clouds concerned are then 1 us apart; every later
+stamp is as before. Not changed: the one-frame lag itself (a larger change to the vendor's
+timing; live behaviour would move). Proof: past-bug tests (a model of the vendor's rule shows the
+repeated stamp after a partial frame and none with the guard; the guard is in the code and the
+check fails without it); unit tests (rendered true for `now`, false for `recorded`, never live;
+`os_cloud` declares it false; the live nodes do not pass it); smoke step 7g requires 0
+non-increasing steps between received clouds over about 20 passes of a 10-frame file starting
+mid-frame, and step 7h the same for a file of complete frames.
+
 ## Differences that can change output or the sensor
 
 Each item says what changed, who it affects (legacy = the image's own command, `ros2 launch ...

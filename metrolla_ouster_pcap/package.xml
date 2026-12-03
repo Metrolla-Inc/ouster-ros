@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>metrolla_ouster_pcap</name>
+  <version>0.15.1</version>
+  <description>Recording playback for the Metrolla driver contract: the vendor's os_cloud and os_pcap components in one process (os_pcap_driver)</description>
+  <maintainer email="aszablya@metrolla.com">Adam Szablya</maintainer>
+  <license>BSD-3-Clause</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>ament_index_cpp</depend>
+  <depend>class_loader</depend>
+  <depend>rclcpp</depend>
+  <depend>rclcpp_components</depend>
+  <exec_depend>ouster_ros</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

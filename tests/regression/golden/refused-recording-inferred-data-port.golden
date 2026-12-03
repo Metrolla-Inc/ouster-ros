@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+ouster-driver: refusing to start: DATA_PORT=7502 is not the recording's lidar port: RECORDING_METADATA='/var/lib/metrolla/recordings/legacy-no-ports.json' has no udp_port_lidar and RECORDING_FILE='/var/lib/metrolla/recordings/legacy-fragmented.pcap' carries the lidar packets (24896 bytes) to port 49916; accepted: DATA_PORT=49916 or unset

@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+ouster-driver: refusing to start: RECORDING_METADATA='/var/lib/metrolla/recordings/partial-current.json' has some of the current metadata format's sections but not beam_intrinsics, imu_intrinsics, lidar_intrinsics, lidar_data_format, calibration_status; the Ouster SDK refuses such a file. Accepted: the legacy (flat) format or the current one with all of sensor_info, beam_intrinsics, imu_intrinsics, lidar_intrinsics, config_params, lidar_data_format, calibration_status

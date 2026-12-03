@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+ouster-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/not-mounted.pcap' does not exist; accepted: a classic pcap file mounted at /var/lib/metrolla/recordings/ (for example a read-only bind mount of the host's recordings directory)

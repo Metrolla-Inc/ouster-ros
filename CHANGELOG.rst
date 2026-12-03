@@ -4,6 +4,34 @@ Changelog
 
 [unreleased]
 ============
+* [Metrolla] Recording playback in the driver contract, for ``v0.15.1-metrolla.2``: with
+  ``RECORDING_FILE`` (a classic pcap under ``/var/lib/metrolla/recordings/``), ``RECORDING_FORMAT=pcap``
+  and ``RECORDING_METADATA`` (the sensor metadata JSON, legacy or current format) the image replays the
+  recording instead of contacting a sensor: same namespace, topics, remap and frames as live,
+  ``RECORDING_LOOP`` (``1`` default, ``0`` plays once and exits 0), ``RECORDING_STAMPS`` (``now`` default:
+  host-clock stamps, never going back at a loop; ``recorded``: the packets' time). Ports come from the
+  metadata; ``DATA_PORT`` must match it; ``SENSOR_IP`` is optional; ``TIME_MODE`` other than ``host`` is
+  refused. The files are checked before start (pcapng refused by name, the pcap must hold UDP to the
+  metadata's lidar port). The image is built with ``BUILD_PCAP=ON``; the new ``metrolla_ouster_pcap``
+  package's ``os_pcap_driver`` runs the vendor's ``os_cloud`` and ``os_pcap`` components in one process
+  (PID 1). Vendor change: ``ouster_pcap`` is linked into ``os_pcap_component`` only, so the live driver's
+  linkage is unchanged (``docs/VENDOR_DIFF.md``). Legacy mode unchanged.
+* [Metrolla] Recording playback, also for ``v0.15.1-metrolla.2``: metadata without ``udp_port_lidar`` /
+  ``udp_port_imu`` (old firmware's legacy metadata) is accepted; the ports are inferred from the recording
+  (the one port carrying datagrams of the metadata's lidar packet size, the one other port with 48-byte
+  LEGACY IMU datagrams or none; ambiguity refused naming the ports and sizes) and the node reads a derived
+  copy, ``<OUSTER_RUN_DIR>/metadata.json``, with the ports added; the mounted file is not changed. An
+  explicit ``udp_port_lidar: 0`` is still refused. The check reads IP-fragmented captures (first fragments);
+  the SDK's reader reassembles them.
+* [Metrolla] Recording playback, also for ``v0.15.1-metrolla.2``: replay at real time. The vendor's
+  ``os_pcap`` slept relative to the previous packet and the oversleeps added up (about 0.92x real time on an
+  OS2-128 2048x10 recording); it now paces against an absolute schedule per pass and re-anchors after a
+  stall of more than 1 s (vendor change, ``docs/VENDOR_DIFF.md``).
+* [Metrolla] Recording playback, also for ``v0.15.1-metrolla.2``: with ``RECORDING_STAMPS=now`` cloud stamps
+  never go back. The vendor's host-time rule gave two equal or decreasing stamps after a partial frame (a
+  recording starting mid-frame, once per loop pass); the new ``os_cloud`` parameter
+  ``metrolla_monotonic_stamps`` (default false, set by the contract for recording playback with ``now`` only)
+  makes such a stamp the previous one plus 1 us. Live behaviour unchanged.
 * [Metrolla] Add ``sensor-tool`` to the driver image (``/usr/local/bin/sensor-tool``, ``docker/sensor_tool.py``):
   reads an Ouster sensor's address, data destination and clock source over its HTTP API and sets them
   (``probe``, ``get-net``, ``set-net``, ``set-dest``, ``set-ptp``). Tested against a fake sensor only; see

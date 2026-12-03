@@ -94,11 +94,13 @@ class LidarPacketHandler {
                        const std::vector<LidarScanProcessor>& handlers,
                        const std::string& timestamp_mode,
                        int64_t ptp_utc_tai_offset,
-                       float min_scan_valid_columns_ratio)
+                       float min_scan_valid_columns_ratio,
+                       bool monotonic_stamps = false)
         : ring_buffer(LIDAR_SCAN_COUNT),
           lidar_scan_handlers{handlers},
           ptp_utc_tai_offset_(ptp_utc_tai_offset),
-          min_scan_valid_columns_ratio_(min_scan_valid_columns_ratio) {
+          min_scan_valid_columns_ratio_(min_scan_valid_columns_ratio),
+          monotonic_stamps_(monotonic_stamps) {
         // initialize lidar_scan processor and buffer
         scan_batcher = std::make_unique<ouster::sdk::core::ScanBatcher>(info);
 
@@ -229,10 +231,10 @@ class LidarPacketHandler {
         const ouster::sdk::core::SensorInfo& info,
         const std::vector<LidarScanProcessor>& handlers,
         const std::string& timestamp_mode, int64_t ptp_utc_tai_offset,
-        float min_scan_valid_columns_ratio) {
+        float min_scan_valid_columns_ratio, bool monotonic_stamps = false) {
         auto handler = std::make_shared<LidarPacketHandler>(
             info, handlers, timestamp_mode, ptp_utc_tai_offset,
-            min_scan_valid_columns_ratio);
+            min_scan_valid_columns_ratio, monotonic_stamps);
         return [handler](const ouster::sdk::core::LidarPacket& lidar_packet) {
             if (handler->lidar_packet_accumlator(lidar_packet)) {
                 handler->ring_buffer_has_elements.notify_one();
@@ -435,6 +437,20 @@ class LidarPacketHandler {
         if (!(*scan_batcher)(lidar_packet, lidar_scan)) return false;
         lidar_scan_estimated_ts = compute_scan_ts(lidar_scan.timestamp());
         lidar_scan_estimated_msg_ts = lidar_handler_ros_time_frame_ts.value();
+        // Metrolla (docs/VENDOR_DIFF.md, "Monotonic stamps"; os_cloud parameter
+        // metrolla_monotonic_stamps, set by the contract's recording playback only): the next
+        // scan's stamp is taken below from the packet that ended this scan. A scan ended by the
+        // next frame's first packet gives that frame's start; a scan ended by its own last packet
+        // gives the start of the scan just ended (one frame behind), so after a partial frame
+        // (a recording starting mid-frame, at every loop pass) two consecutive stamps can be
+        // equal or go back by the arrival jitter. With the parameter, a stamp that is not after
+        // the previous one becomes the previous one plus 1 us. Live (parameter false): unchanged.
+        if (monotonic_stamps_) {
+            if (last_msg_ts_ && lidar_scan_estimated_msg_ts <= *last_msg_ts_) {
+                lidar_scan_estimated_msg_ts = *last_msg_ts_ + rclcpp::Duration(0, 1000);
+            }
+            last_msg_ts_ = lidar_scan_estimated_msg_ts;
+        }
         // set time for next point cloud msg
         lidar_handler_ros_time_frame_ts = extrapolate_frame_ts(
             pf, lidar_packet.buf.data(), packet_receive_time);
@@ -482,6 +498,10 @@ class LidarPacketHandler {
     int64_t ptp_utc_tai_offset_;
 
     float min_scan_valid_columns_ratio_ = 0.0f;
+
+    // Metrolla: monotonic message stamps (lidar_handler_ros_time)
+    bool monotonic_stamps_ = false;
+    std::optional<rclcpp::Time> last_msg_ts_;
 
     bool has_rgb_ = false;
     ouster::sdk::core::img_t<float> r_field_float;

@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+ouster-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/sdk-frame.pcapng' is a pcapng file; the driver takes classic pcap only. Convert on the host: editcap -F pcap IN.pcapng OUT.pcap

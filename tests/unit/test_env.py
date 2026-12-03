@@ -346,12 +346,19 @@ def test_run_broken_image(monkeypatch, tmp_path):
 
 
 def test_selfcheck(tmp_path, capsys):
-    node = tmp_path / "os_driver"
-    node.write_text("")
-    node.chmod(0o755)
-    assert oe.cmd_selfcheck(str(VENDOR_PARAMS), str(node)) == 0
-    assert oe.cmd_selfcheck(str(VENDOR_PARAMS), str(tmp_path / "missing")) == 1
+    node, pcap_node, lib = tmp_path / "os_driver", tmp_path / "os_pcap_driver", tmp_path / "lib.so"
+    for path in (node, pcap_node, lib):
+        path.write_text("")
+        path.chmod(0o755)
+    args = (str(VENDOR_PARAMS), str(node), str(pcap_node), str(lib))
+    assert oe.cmd_selfcheck(*args) == 0
+    assert "live and recording" in capsys.readouterr().out
+    assert oe.cmd_selfcheck(str(VENDOR_PARAMS), str(tmp_path / "missing"), *args[2:]) == 1
     assert "driver binary missing" in capsys.readouterr().err
+    assert oe.cmd_selfcheck(*args[:2], str(tmp_path / "missing"), args[3]) == 1
+    assert "driver binary missing" in capsys.readouterr().err
+    assert oe.cmd_selfcheck(*args[:3], str(tmp_path / "missing.so")) == 1
+    assert "BUILD_PCAP=ON" in capsys.readouterr().err
 
 
 def test_legacy_default_cmd_is_the_dockerfile_cmd():

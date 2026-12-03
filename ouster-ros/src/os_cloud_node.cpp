@@ -69,6 +69,10 @@ class OusterCloud : public OusterProcessingNodeBase {
         declare_parameter("v_reduction", 1);
         declare_parameter("min_scan_valid_columns_ratio", 0.0);
         declare_parameter("mask_path", "");
+        // Metrolla (docs/VENDOR_DIFF.md, "Monotonic stamps"): with TIME_FROM_ROS_TIME, a cloud
+        // stamp that is not after the previous one becomes the previous one plus 1 us. The
+        // contract sets it for recording playback with RECORDING_STAMPS=now only.
+        declare_parameter("metrolla_monotonic_stamps", false);
     }
 
     void metadata_handler(
@@ -218,7 +222,8 @@ class OusterCloud : public OusterProcessingNodeBase {
             lidar_packet_handler = LidarPacketHandler::create(
                 info, processors, timestamp_mode,
                 static_cast<int64_t>(ptp_utc_tai_offset * 1e+9),
-                min_scan_valid_columns_ratio);
+                min_scan_valid_columns_ratio,
+                get_parameter("metrolla_monotonic_stamps").as_bool());
         }
 
         if (impl::check_token(tokens, "TLM")) {

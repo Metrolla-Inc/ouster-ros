@@ -1,0 +1,7 @@
+exit 1
+--- stdout
+--- stderr
+ouster-driver: refusing to start: RECORDING_FORMAT='pcap' is set without RECORDING_FILE; accepted: unset, or together with RECORDING_FILE
+ouster-driver: refusing to start: RECORDING_LOOP='1' is set without RECORDING_FILE; accepted: unset, or together with RECORDING_FILE
+ouster-driver: refusing to start: RECORDING_STAMPS='now' is set without RECORDING_FILE; accepted: unset, or together with RECORDING_FILE
+ouster-driver: refusing to start: RECORDING_METADATA='/var/lib/metrolla/recordings/sdk-frame.json' is set without RECORDING_FILE; accepted: unset, or together with RECORDING_FILE

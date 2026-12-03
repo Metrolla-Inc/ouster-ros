@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+ouster-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/other-ports.pcap' has no UDP packet to the lidar port 7502 that RECORDING_METADATA names (12 packets read); the UDP destination ports it holds: 2368 (6 packets), 2369 (6 packets). Accepted: a recording of this sensor's data with its own metadata
