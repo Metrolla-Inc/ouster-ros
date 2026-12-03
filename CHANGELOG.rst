@@ -36,6 +36,12 @@ Changelog
   reads an Ouster sensor's address, data destination and clock source over its HTTP API and sets them
   (``probe``, ``get-net``, ``set-net``, ``set-dest``, ``set-ptp``). Tested against a fake sensor only; see
   ``docs/sensor-tool.md``.
+* [Metrolla] ``sensor-tool set-time --ip A --source internal|sync-pulse|ptp``: sets the sensor's clock source
+  alone (``timestamp_mode``, written as ``set-ptp`` writes it: staged whole, ``reinitialize``,
+  ``save_config_params``), so that a clock source the unit changed can be put back from the unit. Same answer
+  and outcomes as the other commands; ``unsupported`` on a sensor that shows no ``timestamp_mode``. The fake
+  sensor now refuses (400) a ``timestamp_mode`` that is not one of the SDK's three. Tested against the fake
+  sensor only.
 
 ouster_ros v0.15.0
 ==================
