@@ -135,9 +135,12 @@ volumes:
 - **Stamps.** `TIME_MODE` (the sensor's clock source) means nothing for a file: unset or `host` is
   accepted, anything else is refused with the pointer to `RECORDING_STAMPS`. `RECORDING_STAMPS=now`
   (default) renders `TIME_FROM_ROS_TIME`: `os_cloud` stamps each scan with the host clock when its
-  packets arrive (the same rule as live `TIME_MODE=host`), so stamps follow the host clock, keep the
-  recorded spacing (the packets are paced by it) and never go back, also at a loop. No vendor change
-  was needed for this. `recorded` renders `TIME_FROM_INTERNAL_OSC`: the packets' own column times as
+  packets arrive (the same rule as live `TIME_MODE=host`), so stamps follow the host clock and keep
+  the recorded spacing (the packets are paced by it). They never go back, also at a loop: the
+  contract also sets the Metrolla `os_cloud` parameter `metrolla_monotonic_stamps: true`, because
+  the vendor's rule gives two equal or decreasing stamps after a partial frame (a recording that
+  starts mid-frame, at every pass); such a stamp becomes the previous one plus 1 us
+  (docs/VENDOR_DIFF.md). `recorded` renders `TIME_FROM_INTERNAL_OSC`: the packets' own column times as
   recorded (whatever clock the sensor used then: since boot, PTP, ...); they repeat at each loop.
 - **Loop.** `RECORDING_LOOP=1` restarts the file at its end. A recording of **one frame** is no
   use for playback: it gives at most **one** cloud, not one per loop, because the SDK's
@@ -228,7 +231,9 @@ A third, build only (recording playback): `ouster-ros/CMakeLists.txt` links the 
 `ouster_pcap` into `os_pcap_component` only instead of into `ouster_ros_library`, so the image's
 `BUILD_PCAP=ON` leaves the live `os_driver` linked as before (docs/VENDOR_DIFF.md). A fourth, for
 recording playback only (`os_pcap_node.cpp`): the replay is paced against an absolute schedule per
-pass instead of a relative sleep after each packet, which ran at about 0.92x real time.
+pass instead of a relative sleep after each packet, which ran at about 0.92x real time. A fifth,
+behind the `os_cloud` parameter `metrolla_monotonic_stamps` that only recording playback sets:
+cloud stamps never go back after a partial frame.
 
 ## Release tags
 

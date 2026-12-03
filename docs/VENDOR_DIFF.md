@@ -129,6 +129,35 @@ that delivers every cloud to the counter. This is not new with playback (the liv
 clouds), but a rate measured by an out-of-process subscriber on the default transport (bench3's
 8.96 Hz included) can be lower than what the node publishes.
 
+## Monotonic stamps (`lidar_packet_handler.h`, `os_cloud_node.cpp`, `v0.15.1-metrolla.2`)
+
+A fifth vendor change, in its own commit, active only when the new `os_cloud` parameter
+`metrolla_monotonic_stamps` is true; the contract sets it for recording playback with
+`RECORDING_STAMPS=now` only. Live mode, legacy mode and `RECORDING_STAMPS=recorded` do not set it,
+and the live `os_driver` and `os_image` nodes create their handlers without it (default false),
+so they are unchanged.
+
+The bug: with `TIME_FROM_ROS_TIME` (`lidar_handler_ros_time`) a cloud's stamp is the frame time
+set when the previous scan ended, from the packet that ended it: its arrival minus its first
+column's offset. A scan ended by the next frame's first packet (a partial frame) gives that
+frame's start; a scan ended by its own last packet (a complete frame) gives the start of the scan
+just ended, so stamps run one frame behind. After a partial frame the two rules meet: the frame
+after it is stamped with its own start, the one after that with the same start plus the arrival
+jitter, which can be zero or negative. A recording that starts mid-frame does this at every loop
+pass: bench3 (OS2-128 2048x10, first frame 46 of 128 packets, about 11 s per pass) saw 2
+non-increasing steps in 287 clouds; CI saw a smallest step of -0.0 s (46996431091). A live sensor
+gives such partial frames only at start-up or after lost packets.
+
+Changed: with the parameter, a stamp that is not after the previous one becomes the previous one
+plus 1 us (`lidar_handler_ros_time`). The two clouds concerned are then 1 us apart; every later
+stamp is as before. Not changed: the one-frame lag itself (a larger change to the vendor's
+timing; live behaviour would move). Proof: past-bug tests (a model of the vendor's rule shows the
+repeated stamp after a partial frame and none with the guard; the guard is in the code and the
+check fails without it); unit tests (rendered true for `now`, false for `recorded`, never live;
+`os_cloud` declares it false; the live nodes do not pass it); smoke step 7g requires 0
+non-increasing steps between received clouds over about 20 passes of a 10-frame file starting
+mid-frame, and step 7h the same for a file of complete frames.
+
 ## Differences that can change output or the sensor
 
 Each item says what changed, who it affects (legacy = the image's own command, `ros2 launch ...
