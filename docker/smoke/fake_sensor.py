@@ -16,7 +16,9 @@ recording's own, 2.3.0); the API follows the firmware, as the Ouster SDK expects
   active) and ?persist=true (save);
 - firmware 2.5 and later except 3.0: GET api/v1/user/data (empty).
 
-Every request is logged.
+A staged `timestamp_mode` must be one of the SDK's three (TIME_FROM_INTERNAL_OSC,
+TIME_FROM_SYNC_PULSE_IN, TIME_FROM_PTP_1588; ouster_client/src/types.cpp:46-50): anything else
+is answered 400 and nothing is staged. Every request is logged.
 
 Also what docker/sensor_tool.py uses beyond the SDK's calls, as Ouster's firmware manual describes
 them (as recalled; no real sensor has confirmed this fake): api/v1/system/network, PUT
@@ -53,6 +55,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ouster_packets as op  # noqa: E402
 
 FRAME_PERIOD = 0.1
+
+
+# SDK ouster_client/src/types.cpp:46-50, TIMESTAMP_MODE_STRINGS without "UNKNOWN"
+TIMESTAMP_MODES = ("TIME_FROM_INTERNAL_OSC", "TIME_FROM_SYNC_PULSE_IN", "TIME_FROM_PTP_1588")
+BAD_VALUE = json.dumps({"error_code": "BadRequest", "error_msg": "invalid value"})
+
+
+def bad_timestamp_mode(update: dict) -> bool:
+    return "timestamp_mode" in update and update["timestamp_mode"] not in TIMESTAMP_MODES
 
 
 def version_tuple(text: str) -> tuple[int, int, int]:
@@ -274,7 +285,9 @@ def make_handler(sensor: Sensor):
                 except ValueError:
                     parsed = value
                 if "refuse-config" in sensor.faults:
-                    return self.reply(400, json.dumps({"error_code": "BadRequest", "error_msg": "invalid value"}))
+                    return self.reply(400, BAD_VALUE)
+                if bad_timestamp_mode(parsed if key == "." and isinstance(parsed, dict) else {key: parsed}):
+                    return self.reply(400, BAD_VALUE)
                 with sensor.lock:
                     if key == ".":
                         if not isinstance(parsed, dict):
@@ -312,6 +325,8 @@ def make_handler(sensor: Sensor):
                 return self.reply(400, '"invalid json"')
             if not isinstance(update, dict):
                 return self.reply(400, '"expected an object"')
+            if bad_timestamp_mode(update):
+                return self.reply(400, BAD_VALUE)
             if update.get("udp_dest") == "@auto":
                 update["udp_dest"] = self.client_address[0]
             with sensor.lock:

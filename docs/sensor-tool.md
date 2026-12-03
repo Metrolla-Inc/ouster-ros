@@ -5,6 +5,7 @@ Python) reads an Ouster sensor's own settings and sets them: its address, where 
 data, and its clock source. It implements version 1 of the `sensor-tool` interface that
 `metrolla-hostd`'s `sensor.program` runs (metrolla-edge, `docs/sensor-program.md`). The driver
 never runs it; the host runs it as its own container with `--entrypoint sensor-tool`.
+`set-time` is beside version 1 (proposed for version 2): same answer, same outcomes, same rules.
 
 **Status: tested against a fake sensor only (`docker/smoke/fake_sensor.py` on loopback). No
 command here has been run against a real sensor.** See "Not proven" below before trusting a write.
@@ -18,6 +19,7 @@ sensor-tool set-net  --ip A --new-ip B --netmask M --gateway G [--no-reboot] [--
 sensor-tool set-dest --ip A --dest-ip H --data-port P            [--dry-run] [--verify-timeout S] --driver-stopped
 sensor-tool set-ptp  --ip A --transport L2|UDPv4 --domain N --delay-mechanism E2E|P2P --timescale UTC|TAI
                      [--profile 1588v2] [--clock-source ptp]     [--dry-run] [--verify-timeout S] --driver-stopped
+sensor-tool set-time --ip A --source internal|sync-pulse|ptp [--model M] [--dry-run] [--verify-timeout S] --driver-stopped
 ```
 
 It prints exactly one JSON object on standard output, also for a usage error.
@@ -48,6 +50,7 @@ before anything is sent.
 | `set-net` | `PUT api/v1/system/network/ipv4/override` with the body `"<new address>/<prefix>"` | the netmask goes in the prefix. **The gateway cannot be set**: one other than `0.0.0.0` is listed in `unsupported`. An address the sensor has without an override (DHCP, link-local) is made static (`net.static`). No restart is sent and `--no-reboot` changes nothing. The read-back is at the new address, and the serial number must be the same |
 | `set-dest` | the active configuration with `udp_dest`, `udp_port_lidar` and `udp_port_imu` (data port + 1) changed, staged whole with `set_config_param?args=.+<JSON>`; `reinitialize`; `save_config_params` | the data port is at most 65534 |
 | `set-ptp` | `timestamp_mode: TIME_FROM_PTP_1588` the same way; and, when the transport or the delay mechanism differs, `PUT api/v1/time/ptp/profile` | UDPv4 + E2E is `default`, L2 + P2P is `gptp`, L2 + E2E is `default-l2-relaxed`. A profile that already has the transport and delay asked for is kept (`automotive-slave` for L2 + P2P). `unsupported`: a domain other than 0; P2P over UDPv4 (E2E is set); transport and delay on a sensor that does not show its profile. The timescale is the grandmaster's, not a sensor setting |
+| `set-time` | `timestamp_mode` alone, the same way as `set-ptp` writes it (staged whole; `reinitialize`; `save_config_params`): `internal` is `TIME_FROM_INTERNAL_OSC`, `sync-pulse` is `TIME_FROM_SYNC_PULSE_IN`, `ptp` is `TIME_FROM_PTP_1588` | puts a clock source back: `changed` is `["ptp.clock_source"]`. The PTP profile is not touched (`--source ptp` says so in `warnings`; transport and delay are `set-ptp`'s). `unsupported` (setting `ptp.clock_source`), nothing sent: a sensor whose configuration shows no `timestamp_mode` |
 
 `get-net` reports `ptp.clock_source` as `ptp`, `internal` or `sync-pulse`, the firmware's own
 profile name as `ptp.sensor_profile`, and `ptp.domain` as `null` (no call reads it).
@@ -76,7 +79,8 @@ in `ouster_client/src`); a unit test checks the cited lines still say this:
 | the active set is staged whole, then `reinitialize`, then `save_config_params` to persist | `client.cpp:309-394` (`set_config`), lines 377-390 |
 | `udp_ip` beside `udp_dest` on firmware that has it | `client.cpp:361-363`; `metadata.cpp:319-324` |
 | the keys `udp_dest`, `udp_port_lidar`, `udp_port_imu`, `timestamp_mode` | `metadata.cpp:315-336`, `types.cpp:460-490` |
-| `TIME_FROM_PTP_1588` and the other clock sources | `types.cpp:46-50` |
+| `TIME_FROM_PTP_1588` and the other clock sources: the three `set-time` writes | `types.cpp:46-50` |
+| the keys a sync pulse input has besides `timestamp_mode` (`sync_pulse_in_polarity`, `nmea_*`), which the tool does not read or set | `types.cpp:539-559` |
 | `prod_line`, `prod_sn`, `image_rev` | `sensor_info.cpp:297-301` |
 | `GET api/v1/system/network`; `PUT api/v1/system/network/ipv4/override` with a JSON string, the address "in CIDR form" | `sensor_http_imp.cpp:151-153`, `357-364`; `ouster_sensor/include/ouster/sensor_http.h:330-341` |
 | the IMU port is the data port + 1 | this repository's contract, `docker/ouster_env.py` |
@@ -118,6 +122,14 @@ Nothing here has met a real sensor. In particular a real sensor must confirm:
   read (the SDK has no call), so a value the driver set without saving reads as already right and
   is not saved by the tool. The driver sets the destination, ports and time mode again at every
   start anyway.
+- **`set-time` changes `timestamp_mode` and nothing else.** With `sync-pulse` the sensor takes its
+  time from a pulse on its connector; whether one is cabled, and the polarity and NMEA keys that
+  go with it, are not read or set. With `internal` the sensor's clock counts from its own start.
+  What a real sensor does with its PTP client while the mode is not `TIME_FROM_PTP_1588` is not
+  known here.
+- **The driver sets `timestamp_mode` again at its start** when its `TIME_MODE` is `sensor`,
+  `gps` or `ptp` (`docker/ouster_env.py`), and leaves it alone with `host`: a source put back
+  with `set-time` lasts until such a start.
 - A sensor moved by `set-net` is put back by another `set-net`; the tool never deletes the
   override, so a sensor that was on DHCP stays static.
 - Firmware before 2.2 (no `sensor_info` path) is answered `no-answer`. The tool does not check

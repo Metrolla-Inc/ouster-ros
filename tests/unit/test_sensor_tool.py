@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
+import inspect
 import io
 import ipaddress
 import json
@@ -32,7 +33,8 @@ KEYS = {"sensor_tool", "vendor", "command", "ip", "outcome", "exit_code", "messa
 NET = ["--new-ip", B, "--netmask", MASK, "--gateway", "0.0.0.0"]
 DEST = ["--dest-ip", "127.0.0.77", "--data-port", "2368"]
 PTP = ["--transport", "UDPv4", "--domain", "0", "--delay-mechanism", "E2E", "--timescale", "TAI", "--profile", "1588v2", "--clock-source", "ptp"]
-SETS = {"set-net": NET, "set-dest": DEST, "set-ptp": PTP}
+TIME = ["--source", "ptp"]
+SETS = {"set-net": NET, "set-dest": DEST, "set-ptp": PTP, "set-time": TIME}
 STOPPED = ["--driver-stopped", "--verify-timeout", "1.5"]
 # What metrolla-edge's hostd accepts (sensor_program.TOOL_OUTCOMES; tests/support/fake_sensor_tool.py EXIT).
 HOSTD_EXIT = {"reported": 0, "set": 0, "unchanged": 0, "changes": 2, "refused": 1, "failed": 1, "no-answer": 1, "unsupported": 3, "unverified": 5}
@@ -381,6 +383,155 @@ def test_a_refused_profile_is_failed_and_one_not_taken_is_unverified(fake):
     assert status == 5 and "still different: ptp.transport, ptp.delay_mechanism" in answer["message"]
 
 
+# --- set-time ---------------------------------------------------------------------------------------
+
+MODES = {"internal": "TIME_FROM_INTERNAL_OSC", "sync-pulse": "TIME_FROM_SYNC_PULSE_IN", "ptp": "TIME_FROM_PTP_1588"}
+CONFIGURE = ["GET /api/v1/sensor/cmd/set_config_param", "GET /api/v1/sensor/cmd/reinitialize", "GET /api/v1/sensor/cmd/save_config_params"]
+
+
+@pytest.mark.parametrize("was, source", [(was, source) for was in MODES for source in MODES if was != source])
+def test_set_time_sets_the_clock_source_alone_and_is_idempotent(fake, was, source):
+    sensor = fake(at=A, ptp_profile="gptp")
+    sensor.active["timestamp_mode"] = sensor.staged["timestamp_mode"] = MODES[was]
+    sensor.staged["lidar_mode"] = "512x10"  # something staged earlier by someone else: it must not come along
+    before = copy.deepcopy(sensor.active)
+    answer, status = run(sensor, "set-time", "--ip", A, "--source", source, "--model", "OS-2-128", *STOPPED, expect="set")
+    assert status == 0 and answer["verified"] is True and answer["answers_at"] == A and answer["unsupported"] == []
+    assert answer["changed"] == ["ptp.clock_source"] and answer["wanted"] == {"ptp": {"clock_source": source}}
+    assert answer["before"]["ptp"]["clock_source"] == was and answer["after"]["ptp"]["clock_source"] == source
+    assert {**answer["after"]["ptp"], "clock_source": was} == answer["before"]["ptp"]  # nothing else of PTP moved
+    assert (answer["after"]["net"], answer["after"]["dest"]) == (answer["before"]["net"], answer["before"]["dest"])
+    assert answer["identity"]["model"] == "OS-2-128"
+    sent = writes(sensor)
+    assert [r.partition("?")[0] for r in sent] == CONFIGURE  # as set-ptp writes it: staged whole, made active, saved
+    assert staged_blob(sent[0]) == {**before, "timestamp_mode": MODES[source]} == sensor.active
+    assert sensor.reinits == 1 and sensor.persisted == 1 and sensor.ptp_profile == "gptp"
+    assert not any(r.startswith(("PUT", "POST", "DELETE")) for r in sensor.requests)
+    assert [("set-ptp's" in w) for w in answer["warnings"]] == ([True] if source == "ptp" else [])
+    again, status = run(sensor, "set-time", "--ip", A, "--source", source, *STOPPED, expect="unchanged")
+    assert status == 0 and again["changed"] == [] and again["verified"] is True and writes(sensor) == sent
+    dry, _ = run(sensor, "set-time", "--ip", A, "--source", source, "--dry-run", expect="unchanged")
+    assert dry["exit_code"] == 0 and writes(sensor) == sent
+
+
+def test_set_time_puts_back_what_set_ptp_changed(fake):
+    """The reason for the command: a clock source this unit changed is put back from the unit."""
+    sensor = fake(at=A)
+    original = copy.deepcopy(sensor.active)
+    run(sensor, "set-ptp", "--ip", A, *PTP, *STOPPED, expect="set")
+    assert sensor.active["timestamp_mode"] == "TIME_FROM_PTP_1588"
+    answer, _ = run(sensor, "set-time", "--ip", A, "--source", "internal", *STOPPED, expect="set")
+    assert sensor.active == original and answer["after"]["ptp"]["clock_source"] == "internal"
+    assert [r.partition("?")[0] for r in writes(sensor)] == CONFIGURE * 2  # the same three calls, both ways
+    assert sensor.reinits == 2 and sensor.persisted == 2
+
+
+def test_set_time_dry_run_says_what_would_change_and_writes_nothing(fake):
+    sensor = fake(at=A)
+    for stopped in ([], ["--driver-stopped"]):  # a dry run reads only, beside the running driver too
+        answer, status = run(sensor, "set-time", "--ip", A, "--source", "sync-pulse", "--dry-run", *stopped, expect="changes")
+        assert status == 2 and answer["changed"] == ["ptp.clock_source"] and answer["wanted"] == {"ptp": {"clock_source": "sync-pulse"}}
+        assert answer["before"]["ptp"]["clock_source"] == "internal" and answer["after"] is None and answer["verified"] is None
+    assert writes(sensor) == [] and sensor.reinits == 0 and sensor.persisted == 0
+    assert sensor.active["timestamp_mode"] == sensor.staged["timestamp_mode"] == "TIME_FROM_INTERNAL_OSC"
+
+
+def test_set_time_without_the_driver_stopped_is_refused_before_anything_is_sent(fake):
+    sensor = fake(at=A)
+    for source in MODES:  # also the source the sensor already has: the refusal comes before the read
+        answer, status = run(sensor, "set-time", "--ip", A, "--source", source, expect="refused")
+        assert status == 1 and "set-time writes to the sensor and needs --driver-stopped" in answer["message"]
+        assert answer["sessions"] == {"http": 0, "max_concurrent": 0} and answer["before"] is None
+    assert sensor.requests == []
+
+
+@pytest.mark.parametrize("shown", ["absent", None, 3, ""])
+def test_set_time_on_a_sensor_that_shows_no_timestamp_mode_is_unsupported(fake, shown):
+    sensor = fake(at=A)
+    if shown == "absent":
+        del sensor.active["timestamp_mode"]
+    else:
+        sensor.active["timestamp_mode"] = shown
+    for extra in (STOPPED, ["--dry-run"]):
+        answer, status = run(sensor, "set-time", "--ip", A, "--source", "internal", *extra, expect="unsupported")
+        assert status == 3 and answer["unsupported"] == [{"setting": "ptp.clock_source", "reason": answer["unsupported"][0]["reason"]}]
+        assert "no timestamp_mode" in answer["message"] and "nothing was sent" in answer["message"]
+        assert answer["changed"] == [] and answer["wanted"] is None and answer["before"]["ptp"]["clock_source"] is None
+    assert writes(sensor) == [] and sensor.reinits == 0 and sensor.persisted == 0
+
+
+def test_set_time_from_a_mode_the_tool_does_not_know_is_set(fake):
+    """A timestamp_mode with a name the SDK does not have is shown as it is, and can be replaced."""
+    sensor = fake(at=A)
+    sensor.active["timestamp_mode"] = "TIME_FROM_SOMETHING_NEW"
+    answer, _ = run(sensor, "set-time", "--ip", A, "--source", "internal", *STOPPED, expect="set")
+    assert answer["before"]["ptp"]["clock_source"] == "TIME_FROM_SOMETHING_NEW" and sensor.active["timestamp_mode"] == "TIME_FROM_INTERNAL_OSC"
+
+
+def test_set_time_the_sensor_refuses_is_failed(fake):
+    sensor = fake(at=A, faults={"refuse-config"})
+    answer, status = run(sensor, "set-time", "--ip", A, "--source", "ptp", *STOPPED, expect="failed")
+    assert status == 1 and "the sensor refused" in answer["message"] and "HTTP 400" in answer["message"]
+    assert len(writes(sensor)) == 1 and sensor.reinits == 0 and sensor.persisted == 0  # the run stopped at the refusal
+    assert sensor.active["timestamp_mode"] == sensor.staged["timestamp_mode"] == "TIME_FROM_INTERNAL_OSC"
+
+
+def test_set_time_that_does_not_read_back_is_unverified(fake):
+    sensor = fake(at=A, faults={"ignore-config"})  # every call is answered, and the mode stays
+    answer, status = run(sensor, "set-time", "--ip", A, "--source", "ptp", *STOPPED, expect="unverified")
+    assert status == 5 and answer["verified"] is False and answer["answers_at"] == A
+    assert answer["after"]["ptp"]["clock_source"] == "internal" and "still different: ptp.clock_source" in answer["message"]
+
+
+def test_set_time_reading_back_another_source_is_unverified(fake, monkeypatch):
+    sensor = fake(at=A)
+    real = sensor_tool.Writer.configure
+
+    def configure(self, ip, active, changes):
+        real(self, ip, active, changes)
+        sensor.active["timestamp_mode"] = "TIME_FROM_SYNC_PULSE_IN"  # the sensor ends on a third source
+    monkeypatch.setattr(sensor_tool.Writer, "configure", configure)
+    answer, status = run(sensor, "set-time", "--ip", A, "--source", "ptp", *STOPPED, expect="unverified")
+    assert status == 5 and answer["verified"] is False and answer["after"]["ptp"]["clock_source"] == "sync-pulse"
+
+
+def test_set_time_on_a_sensor_that_goes_silent_after_the_change_is_unverified(fake, monkeypatch):
+    sensor = fake(at=A)
+    real = sensor_tool.Writer.configure
+
+    def configure(self, ip, active, changes):
+        real(self, ip, active, changes)
+        sensor.faults.add("silent")
+    monkeypatch.setattr(sensor_tool.Writer, "configure", configure)
+    answer, status = run(sensor, "set-time", "--ip", A, "--source", "ptp", *STOPPED, expect="unverified")
+    assert status == 5 and answer["verified"] is False and answer["answers_at"] is None and answer["after"] is None
+
+
+def test_set_time_answers_no_answer_when_nothing_is_there(fake):
+    sensor = fake(at=B)  # listens on A too, and is not there
+    answer, status = run(sensor, "set-time", "--ip", A, "--source", "ptp", *STOPPED, expect="no-answer")
+    assert status == 1 and answer["identity"] is None and sensor.requests == []
+
+
+@pytest.mark.parametrize("words", [
+    [], ["--source", "ntp"], ["--source", "host"], ["--source", "TIME_FROM_PTP_1588"], ["--source", "ptp", "--source"],
+    ["--source", "ptp", "--ntp-server", "127.0.0.1"], ["--source", "ptp", "--verify-timeout", "soon"], ["--source", "ptp", "--help"],
+])
+def test_set_time_arguments_are_checked_before_anything_is_sent(fake, words):
+    sensor = fake(at=A)
+    answer, status = run(sensor, "set-time", "--ip", A, *words, "--driver-stopped", expect="refused")
+    assert status == 1 and answer["message"].startswith("usage: ") and answer["sessions"] == {"http": 0, "max_concurrent": 0}
+    assert sensor.requests == []
+
+
+def test_set_time_can_write_nothing_but_the_timestamp_mode():
+    source = inspect.getsource(sensor_tool.set_time)
+    assert source.count("Writer(run).") == 1 and 'Writer(run).configure(ip, state["dest"]["_active"], {"timestamp_mode": MODE[args.source]})' in source
+    assert sensor_tool.MODE == MODES and set(sensor_tool.MODE.values()) == set(sensor_tool.CLOCK)
+    assert inspect.getsource(sensor_tool.set_ptp).count("writer.configure") == 1  # the one call set-time's is the same as
+    assert sensor_tool.HANDLERS.keys() == set(sensor_tool.COMMANDS)  # set-time is beside interface version 1, not in it
+
+
 # --- set-net ----------------------------------------------------------------------------------------
 
 
@@ -469,6 +620,8 @@ def test_another_sensor_at_the_new_address_fails(fake):
     (["set-dest", "--ip", A, "--dest-ip", B, "--data-port", "0"], "set-dest"),
     (["set-ptp", "--ip", A, "--transport", "CAN", "--domain", "0", "--delay-mechanism", "E2E", "--timescale", "TAI"], "set-ptp"),
     (["get-net", "--ip", A, "--help"], "get-net"),
+    (["set-time"], "set-time"), (["set-time", "--ip", A, "--source", "gps"], "set-time"),
+    (["set-time", "--ip", "sensor.local", "--source", "ptp"], "set-time"),
 ])
 def test_it_prints_one_json_object_also_for_a_usage_error(argv, command):
     done = subprocess.run([sys.executable, "-I", str(TOOL), *argv], capture_output=True, text=True, timeout=30)
@@ -522,6 +675,8 @@ def test_hostd_arguments_are_accepted(fake):
     run(sensor, "set-dest", *base, "--driver-stopped", "--dest-ip", "127.0.0.77", "--data-port", "2368", "--verify-timeout", "60", expect="set")
     run(sensor, "set-net", *base, "--new-ip", B, "--netmask", MASK, "--gateway", "0.0.0.0", "--verify-timeout", "60", "--dry-run", expect="changes")
     run(sensor, "set-net", *base, "--driver-stopped", "--new-ip", B, "--netmask", MASK, "--gateway", "0.0.0.0", "--verify-timeout", "60", expect="set")
+    run(sensor, "set-time", "--ip", B, "--model", "OS-1-64", "--driver-stopped", "--source", "internal", "--verify-timeout", "60", expect="set")
+    run(sensor, "set-time", "--ip", B, "--model", "OS-1-64", "--driver-stopped", "--source", "ptp", "--verify-timeout", "60", expect="set")
     final, _ = run(sensor, "get-net", "--ip", B, "--model", "OS-1-64", "--driver-stopped", expect="reported")
     assert final["after"]["net"]["ip"] == B and final["after"]["dest"]["data_port"] == 2368 and final["after"]["ptp"]["clock_source"] == "ptp"
 
@@ -563,6 +718,9 @@ def test_the_sources_cited_are_where_the_tool_says():
     assert "curl_easy_escape" in lines("ouster_sensor/src/curl_client.h", 100, 107)
     types_cpp = "ouster_client/src/types.cpp"
     assert all(f'"{name}"' in lines(types_cpp, 46, 50) for name in sensor_tool.CLOCK)
+    assert lines(types_cpp, 46, 50).count('"TIME_FROM_') == 3 and '"UNKNOWN"' in lines(types_cpp, 46, 50)  # set-time's three, and no other
+    pulse = lines(types_cpp, 539, 559)
+    assert 'root["sync_pulse_in_polarity"]' in pulse and 'root["nmea_in_polarity"]' in pulse
     assert all(f'root["{key}"]' in lines(types_cpp, 460, 490) for key in sensor_tool.SETTABLE if key != "udp_ip")
     metadata = "ouster_client/src/metadata.cpp"
     assert all(f"$.config_params.{key}" in lines(metadata, 315, 336) for key in sensor_tool.SETTABLE)
