@@ -778,3 +778,33 @@ def test_fragments_reassemble_to_the_datagram():
     assert data[8:] == payload and struct.unpack_from("!HH", data, 2) == (49916, 8 + len(payload))
     offsets = [struct.unpack_from("!H", p, 20)[0] for p in pieces]
     assert offsets[0] == 0x2000 and offsets[-1] & 0x2000 == 0
+
+
+# --- monotonic stamps (metrolla_monotonic_stamps) -----------------------------------------------
+
+@pytest.mark.parametrize("stamps,value", [("now", "true"), ("recorded", "false")])
+def test_monotonic_stamps_rendered_in_recording_mode(stamps, value, fixtures):
+    text = oe.render(oe.parse(env(RECORDING_STAMPS=stamps)), str(VENDOR_PARAMS))
+    assert f"    metrolla_monotonic_stamps: {value}" in text.splitlines()
+
+
+def test_monotonic_stamps_never_rendered_live():
+    s = oe.parse({"METROLLA_DRIVER_CONTRACT": "1", "LIDAR_MODEL": "os1", "SENSOR_IP": "10.0.0.2"})
+    assert "metrolla_monotonic_stamps" not in oe.render(s, str(VENDOR_PARAMS))
+    assert "metrolla_monotonic_stamps" not in VENDOR_PARAMS.read_text()
+
+
+def test_monotonic_stamps_parameter_wiring():
+    """os_cloud declares the parameter (default false) and passes it to the handler; the live
+    driver and the image node create their handlers without it (false: unchanged)."""
+    src = REPO / "ouster-ros/src"
+    cloud = (src / "os_cloud_node.cpp").read_text()
+    assert 'declare_parameter("metrolla_monotonic_stamps", false);' in cloud
+    assert 'get_parameter("metrolla_monotonic_stamps").as_bool());' in cloud
+    for name in ("os_driver_node.cpp", "os_image_node.cpp"):
+        text = (src / name).read_text()
+        assert "metrolla_monotonic_stamps" not in text
+        assert "min_scan_valid_columns_ratio);" in text  # create(...) without the new argument
+    handler = (src / "lidar_packet_handler.h").read_text()
+    assert "float min_scan_valid_columns_ratio, bool monotonic_stamps = false) {" in handler
+    assert "bool monotonic_stamps_ = false;" in handler

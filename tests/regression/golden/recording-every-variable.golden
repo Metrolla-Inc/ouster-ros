@@ -251,9 +251,10 @@ exit 0
     min_distance: -1
     # Added by the contract: the nodes start themselves (configure, activate), no launch file.
     auto_start: true
-    # Added by the contract for os_pcap: the recording.
+    # Added by the contract for os_pcap (the recording) and os_cloud (stamps).
     pcap_file: "/var/lib/metrolla/recordings/sdk-frame-ns-big-endian.pcap"
     loop: false
     progress_update_freq: 0.01
+    metrolla_monotonic_stamps: false
 # exec: /opt/ros2_ws/install/metrolla_ouster_pcap/lib/metrolla_ouster_pcap/os_pcap_driver --ros-args -r __ns:=/dock_west --params-file /tmp/replay/driver_params.yaml -r points:=/lidar/dock_points
 --- stderr

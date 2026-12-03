@@ -1176,11 +1176,17 @@ def contract_params(s: Settings) -> dict[str, object]:
     }
 
 
-RECORDING_KEYS = ("pcap_file", "loop", "progress_update_freq")
+RECORDING_KEYS = ("pcap_file", "loop", "progress_update_freq", "metrolla_monotonic_stamps")
 
 
 def recording_params(r: Recording) -> dict[str, object]:
-    return {"pcap_file": r.file, "loop": r.loop, "progress_update_freq": PROGRESS_UPDATE_FREQ}
+    # metrolla_monotonic_stamps (os_cloud, a Metrolla parameter; docs/VENDOR_DIFF.md): with
+    # RECORDING_STAMPS=now a cloud stamp that is not after the previous one becomes the previous
+    # one plus 1 us, so stamps never go back at a loop pass (a file starting mid-frame gave equal
+    # or decreasing steps). With recorded the packets' time is kept as it is (it repeats at a
+    # loop by definition). Never rendered live (the parameter defaults to false).
+    return {"pcap_file": r.file, "loop": r.loop, "progress_update_freq": PROGRESS_UPDATE_FREQ,
+            "metrolla_monotonic_stamps": r.stamps == "now"}
 
 
 def render_params(s: Settings, source: str) -> str:
@@ -1251,7 +1257,7 @@ def render_recording(s: Settings, body: str) -> str:
     footer = ["    # Added by the contract: the nodes start themselves (configure, activate), no "
               "launch file.",
               "    auto_start: true",
-              "    # Added by the contract for os_pcap: the recording."]
+              "    # Added by the contract for os_pcap (the recording) and os_cloud (stamps)."]
     footer += [f"    {k}: {yaml_scalar(v)}" for k, v in recording_params(r).items()]
     return "\n".join(header) + "\n" + body + "\n" + "\n".join(footer) + "\n"
 
