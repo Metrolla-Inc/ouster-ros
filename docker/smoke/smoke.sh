@@ -629,10 +629,12 @@ packets, points, rate, frames = got["packets_per_s"], got["points_per_s"], want[
 gaps = got.get("stamp_gaps_s")
 print(f"lidar packets {packets}/s of {rate:.1f}/s ({packets / rate:.3f}x), clouds {points}/s of {frames:.2f} frames/s, stamp gaps {gaps}")
 sys.exit(0)' "$WORK/rec-large.rate.json" "$WORK/rates.json" || true
+expect "recording: cloud stamps strictly increasing (0 non-increasing steps between received clouds)" \
+    python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r.get("non_increasing_steps"), r.get("smallest_step_s")); sys.exit(0 if r.get("non_increasing_steps") == 0 and r.get("points_total", 0) > 20 else 1)' "$WORK/rec-large.rate.json"
 stop_and_expect_zero recording-large-data
 docker rm -f "$NAME" > /dev/null 2>&1 || true
 
-echo "== 7g. a recording that starts mid-frame, looped: clouds per pass (for the record, not a requirement)"
+echo "== 7g. a recording that starts mid-frame, looped: stamps strictly increasing; clouds per pass for the record"
 docker run -d --name "$NAME" --network none "${REC_RESTRICT[@]}" "${REC_ENV[@]}" "${LARGE[@]}" \
     -e "RECORDING_FILE=$R/loop10-partial-first.pcap" "$IMAGE" > /dev/null
 rec_rate rec-partial "container:$NAME" /replay/lidar_packets /replay/points
@@ -642,6 +644,11 @@ got, want = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 points, every, complete = got.get("points_per_s"), want["partial_frames_per_s"], want["partial_complete_frames_per_s"]
 print(f"recording: starting mid-frame: {points} clouds/s; every frame published (the partial first "
       f"one too) would be {every:.2f}/s, complete frames only {complete:.2f}/s")' "$WORK/rec-partial.rate.json" "$WORK/rates.json" || true
+# Past bug (docs/VENDOR_DIFF.md, "Monotonic stamps"): with a file starting mid-frame, at every
+# loop pass two consecutive stamps were equal or went back (CI 46996431091: smallest step -0.0 s;
+# bench3: 2 in 287 clouds). 20 s of a 1 s file: about 20 passes.
+expect "recording (mid-frame start): cloud stamps strictly increasing across about 20 loop passes" \
+    python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print("non-increasing steps", r.get("non_increasing_steps"), "smallest step", r.get("smallest_step_s"), "clouds", r.get("points_total")); sys.exit(0 if r.get("non_increasing_steps") == 0 and r.get("points_total", 0) > 60 else 1)' "$WORK/rec-partial.rate.json"
 stop_and_expect_zero recording-partial-first
 docker rm -f "$NAME" > /dev/null 2>&1 || true
 RATE_ENV=()

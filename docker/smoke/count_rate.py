@@ -68,8 +68,12 @@ def main() -> int:
     if stamps:
         s = [stamp for t, stamp in stamps if begin <= t < end]
         gaps = [round(b - a, 3) for a, b in zip(s, s[1:])]
+        exact = [b - a for a, b in zip(s, s[1:])]
         out["stamp_gaps_s"] = {"min": min(gaps, default=None), "max": max(gaps, default=None),
                                "over_0.15": sum(g > 0.15 for g in gaps), "count": len(gaps)}
+        # Consecutive received stamps (a missed cloud does not hide a step back): steps <= 0.
+        out["non_increasing_steps"] = sum(step <= 0 for step in exact)
+        out["smallest_step_s"] = min(exact, default=None)
     print(json.dumps(out))
     return 0
 
