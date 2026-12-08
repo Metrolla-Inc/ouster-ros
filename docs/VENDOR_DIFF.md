@@ -158,6 +158,48 @@ check fails without it); unit tests (rendered true for `now`, false for `recorde
 non-increasing steps between received clouds over about 20 passes of a 10-frame file starting
 mid-frame, and step 7h the same for a file of complete frames.
 
+## The sensor's datagrams only (`os_sensor_node.cpp`, `v0.15.1-metrolla.3`)
+
+A sixth vendor change, in its own commit, active only when the new `os_driver` parameter
+`metrolla_sensor_packets_only` is true; the contract sets it for every live run. Legacy mode
+(the vendor's parameter file) and recording playback (no socket) do not have it.
+
+The bug, found with a real OS1-64 on a product unit (8 Dec 2026): the SDK binds the lidar and IMU
+sockets to every address of the host (`udp_data_socket`, `client.cpp`), so any datagram sent to
+the data port from anywhere reaches the node, and `recv_fixed` reads one of another length as a
+failed packet ("Unexpected udp packet length: N", a warning each). On a product unit that
+"anywhere" is the unit itself: every Fast DDS participant sends discovery datagrams to
+127.0.0.1 on the ports 7400 + 250 x domain + 10 + 2 x n for the first 53 participants (the
+product profile's `maxInitialPeersRange`), and n = 46 in domain 0 is **7502**, Ouster's default
+lidar port. Measured on a unit running a product stack (about 36 Fast DDS participants): about 12 such
+504-byte datagrams a second. Two effects: the warning about 12 times a second for as long as the driver runs, and,
+because `read_lidar_packet` reactivates the sensor after 60 failed reads in a row with no lidar
+packet between them, a second reconfiguration of the sensor at every start (the sensor sends
+nothing for about 15 s while it initializes, the discovery datagrams keep coming). Once lidar
+packets flow the count resets at each one, so the driver then holds: clouds came at the full
+rate, with the warnings.
+
+The fix: after the client is made, `create_sensor_client` attaches a classic BPF socket filter
+(`SO_ATTACH_FILTER`) to both data sockets that passes an IPv4 datagram only when its source
+address is the sensor's (`sensor_hostname`, which the contract requires to be an IPv4 address),
+and passes anything that is not IPv4 as before. The kernel drops the rest before the socket sees
+it (counted in `Udp InErrors`), so the SDK is not changed. A host name or a multicast
+destination gets no filter, and the node says so in a warning. With the filter on, the node
+logs "Data ports L/I: reading datagrams from A only".
+
+Proof: on the real sensor, default port 7502, beside the unit's DDS traffic (1,498 foreign
+datagrams to 127.0.0.1:7502 in 125 s): 2,371 clouds in 120 s at 20.0 Hz with no gap, 2,500
+frames on the wire with none missing, and a driver log of 19 lines with no warning; the same
+image without the change logged the warning 363 times in 30 s and reconfigured the sensor a
+second time at start. In CI: smoke step 4a sends 504-byte datagrams to 127.0.0.1:7502 and 7503 for the whole
+run, the sensor's start included, and requires that none is read, that the kernel dropped them
+and that the node did not reconfigure the sensor over read errors; a past-bug test pins the
+filter, the parameter and the two calls, and fails without any of them; unit tests pin the
+render (true for every live run, never for a recording, absent from the vendor's file).
+
+Not covered: IPv6 (passed unfiltered, as before); a second sensor behind the same address (NAT);
+a sensor addressed by host name. Worth offering upstream as an option.
+
 ## Differences that can change output or the sensor
 
 Each item says what changed, who it affects (legacy = the image's own command, `ros2 launch ...
@@ -294,7 +336,10 @@ then the weekly issue keeps saying the fork is behind its old base, which is no 
 
 ## Not proven (needs hardware)
 
-Real firmware HTTP behaviour on 2.4, 2.5, 3.0, 3.1, 3.2 (the fake sensor follows the SDK's code,
+Proven on one real sensor (8 Dec 2026, an OS1-64 on firmware 2.5.3 at 1024x20,
+`RNG19_RFL8_SIG16_NIR16`; docs/METROLLA_DRIVER_CONTRACT.md, "Proven on a real sensor"): the
+contract run, what the start writes, and firmware 2.5.3's HTTP behaviour. Still not proven:
+real firmware HTTP behaviour on 2.4, 3.0, 3.1, 3.2 (the fake sensor follows the SDK's code,
 not a sensor), the sensor's factory values for item 2 and its response to those writes, the
 firmware of the fleet sensors (item 1), PTP and sync-pulse time on a real sensor, reconnect after
 power loss, other models and modes (only OS-2-128 1024x10 `RNG19_RFL8_SIG16_NIR16` with the

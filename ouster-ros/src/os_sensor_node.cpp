@@ -14,6 +14,12 @@
 
 #include <chrono>
 
+#if defined(__linux__)
+#include <arpa/inet.h>
+#include <linux/filter.h>
+#include <sys/socket.h>
+#endif
+
 #include "os_sensor_node.h"
 #include <ouster/metadata.h>
 #include "ouster_ros/impl/file_util.h"
@@ -36,7 +42,49 @@ using ouster::sdk::core::SensorInfo;
 using ouster::sdk::core::PacketFormat;
 using ouster::sdk::core::SensorConfig;
 
+// Metrolla: the SDK defines these two in client.cpp (extern, in no header).
+namespace ouster {
+namespace sdk {
+namespace sensor {
+extern int get_lidar_socket_fd(Client& cli);
+extern int get_imu_socket_fd(Client& cli);
+}  // namespace sensor
+}  // namespace sdk
+}  // namespace ouster
+
 namespace ouster_ros {
+
+namespace {
+// Metrolla (metrolla_sensor_packets_only): the SDK binds the data sockets to every address of
+// the host, so a datagram from anything else to the same port (another program's discovery on
+// 127.0.0.1, for one) is read as a packet of the wrong length: a warning each, and after 60 in
+// a row with no lidar packet between them the node reconfigures the sensor. This socket filter
+// lets the kernel drop every IPv4 datagram whose source is not the sensor before the socket
+// sees it. Anything that is not IPv4 passes, as before.
+bool accept_only_from(int fd, const std::string& sensor_ipv4) {
+#if defined(__linux__)
+    in_addr addr{};
+    if (inet_pton(AF_INET, sensor_ipv4.c_str(), &addr) != 1) return false;
+    sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_B | BPF_ABS, static_cast<uint32_t>(SKF_NET_OFF)),
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x40, 0, 3),  // not IPv4: accept
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(SKF_NET_OFF + 12)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(addr.s_addr), 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, 0),           // another IPv4 source: drop
+        BPF_STMT(BPF_RET | BPF_K, 0xffffffff),  // accept, whole datagram
+    };
+    sock_fprog prog{};
+    prog.len = sizeof(code) / sizeof(code[0]);
+    prog.filter = code;
+    return setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) == 0;
+#else
+    (void)fd;
+    (void)sensor_ipv4;
+    return false;
+#endif
+}
+}  // namespace
 
 OusterSensor::OusterSensor(const std::string& name,
                            const rclcpp::NodeOptions& options)
@@ -116,6 +164,8 @@ void OusterSensor::declare_parameters() {
     declare_parameter("sync_pulse_out_angle", -1);
     declare_parameter("sync_pulse_out_pulse_width", -1);
     declare_parameter("min_distance", -1);
+    // Metrolla: read only the sensor's own datagrams on the data ports (see accept_only_from).
+    declare_parameter("metrolla_sensor_packets_only", false);
 }
 
 bool OusterSensor::start() {
@@ -489,6 +539,23 @@ std::shared_ptr<ouster::sdk::sensor::Client> OusterSensor::create_sensor_client(
 #elif defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+
+    if (get_parameter("metrolla_sensor_packets_only").as_bool()) {
+        // Metrolla: unicast from an IPv4 sensor address only; a host name or a multicast
+        // destination keeps the vendor's sockets as they are, and says so.
+        bool filtered = !ouster::sdk::sensor::in_multicast(udp_dest) &&
+            accept_only_from(ouster::sdk::sensor::get_lidar_socket_fd(*cli), hostname) &&
+            accept_only_from(ouster::sdk::sensor::get_imu_socket_fd(*cli), hostname);
+        if (filtered) {
+            RCLCPP_INFO_STREAM(get_logger(), "Data ports " << lidar_port << "/" << imu_port
+                               << ": reading datagrams from " << hostname << " only");
+        } else {
+            RCLCPP_WARN_STREAM(get_logger(), "metrolla_sensor_packets_only: no source filter "
+                               "on the data ports (" << hostname << " is not an IPv4 address, "
+                               "or the destination is multicast); datagrams from any source "
+                               "are read");
+        }
+    }
 
     return cli;
 }

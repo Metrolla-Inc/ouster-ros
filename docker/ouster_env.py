@@ -1177,6 +1177,9 @@ def contract_params(s: Settings) -> dict[str, object]:
 
 
 RECORDING_KEYS = ("pcap_file", "loop", "progress_update_freq", "metrolla_monotonic_stamps")
+# os_driver's Metrolla parameter (live only): a socket filter on the data ports, so that only the
+# sensor's own datagrams are read.
+SENSOR_PACKETS_ONLY = "metrolla_sensor_packets_only"
 
 
 def recording_params(r: Recording) -> dict[str, object]:
@@ -1203,7 +1206,7 @@ def render_params(s: Settings, source: str) -> str:
         if m and m["key"] in wanted:
             seen[m["key"]] = seen.get(m["key"], 0) + 1
             lines[i] = f"{m['indent']}{m['key']}: {yaml_scalar(wanted[m['key']])}"
-        elif m and m["key"] in ("auto_start",) + RECORDING_KEYS:
+        elif m and m["key"] in ("auto_start", SENSOR_PACKETS_ONLY) + RECORDING_KEYS:
             raise BrokenImage(f"driver_params.yaml already sets {m['key']}")
     if node_keys != 1:
         raise BrokenImage(f"driver_params.yaml: expected '{VENDOR_NODE_KEY}' exactly once")
@@ -1226,6 +1229,10 @@ def render_params(s: Settings, source: str) -> str:
     footer = [
         "    # Added by the contract: the node starts itself (configure, activate), no launch file.",
         "    auto_start: true",
+        "    # Added by the contract: the data ports take the sensor's own datagrams only (a",
+        "    # Metrolla parameter, docs/VENDOR_DIFF.md). Another program's packets to the same",
+        "    # port on this host (Fast DDS discovery reaches 7502) are dropped by the kernel.",
+        f"    {SENSOR_PACKETS_ONLY}: true",
     ]
     return "\n".join(header) + "\n" + body + "\n" + "\n".join(footer) + "\n"
 

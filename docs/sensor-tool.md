@@ -7,8 +7,10 @@ data, and its clock source. It implements version 1 of the `sensor-tool` interfa
 never runs it; the host runs it as its own container with `--entrypoint sensor-tool`.
 `set-time` is beside version 1 (proposed for version 2): same answer, same outcomes, same rules.
 
-**Status: tested against a fake sensor only (`docker/smoke/fake_sensor.py` on loopback). No
-command here has been run against a real sensor.** See "Not proven" below before trusting a write.
+**Status: run against one real sensor, an OS1-64 (OS-1-64-U02) on firmware 2.5.3, on 8 Dec 2026:
+`probe`, `get-net`, `set-dest`, `set-net` and every dry run ("Proven on a real sensor" below).
+`set-ptp` and `set-time` have written to the fake sensor only (`docker/smoke/fake_sensor.py` on
+loopback), and no sensor on firmware 3.x has been met.** See "Not proven" before trusting those.
 
 ## Commands
 
@@ -90,9 +92,49 @@ behaves after the override, and everything of PTP beyond `timestamp_mode` (`GET 
 `PUT api/v1/time/ptp/profile`) are from Ouster's firmware user manual (HTTP API v1) **as
 recalled**. The manual is not in this repository.
 
+## Proven on a real sensor
+
+An OS1-64 (`prod_line` OS-1-64-U02, part 840-102145-D) on firmware v2.5.3, mode 1024x20, static
+address 192.168.1.201/24, on a lab switch, 8 Dec 2026. The tool was the one in the image
+`v0.15.1-metrolla.2`, run as the host runs it (`docker run --network host --entrypoint
+sensor-tool`). The sensor's configuration, metadata and network settings were saved before and
+after every write; after the last one they were the same as before the first (the same sha256 for
+the configuration). The sensor's own answers to the four reads are in
+`tests/unit/real/os1-64-fw2.5.3.json` (serial numbers and MAC replaced), and
+`tests/unit/test_sensor_tool.py` replays them.
+
+| Command | On the sensor | Result |
+|---|---|---|
+| `probe`, `get-net` | beside the running driver and with it stopped | `reported`; model, serial, MAC, firmware; address, netmask from the prefix, `static` true; destination and ports; clock source `internal`, profile `default` (UDPv4, E2E), port `LISTENING` (no grandmaster there); 4 connections, one at a time |
+| `set-dest --dry-run`, `set-ptp --dry-run`, `set-net --dry-run`, `set-time --dry-run` | beside the running driver | `changes` (exit 2) naming the settings, or `unchanged`; nothing written (configuration unchanged) |
+| a write without `--driver-stopped` | | `refused`, 0 connections |
+| `set-dest` (ports 17502/17503 back to 7502/7503) | driver stopped | `set`, read back; 11 connections |
+| `set-dest` again | | `unchanged`, nothing sent; 4 connections |
+| `set-dest` to another address and port, and back | | `set` twice (`dest.ip`, `dest.data_port`, `dest.imu_port`) |
+| `set-net` 192.168.1.201 to .202, and back | driver stopped | `set` twice, `answers_at` the new address; the sensor answered there about 2 s after the PUT, with no restart, and no longer at the old one; 9 connections |
+| `set-net` to the address it has | | `unchanged`, nothing sent |
+| `set-net` with a gateway | dry run | the gateway listed in `unsupported`, the rest `unchanged` |
+
+What that settles of the list below: firmware 2.5.3 answers the `sensor/cmd` calls (read, stage,
+`reinitialize`, `save_config_params`, with the expected answers); `GET api/v1/system/network` has
+`ipv4.addr`, `ipv4.override` (both `"<address>/<prefix>"`), `ipv4.link_local` and `ethaddr`;
+`GET api/v1/time/ptp` has `profile` and `port_data_set.port_state`; the override PUT takes the
+JSON string `"<address>/<prefix>"` and is applied at once.
+
+Seen on that sensor and worth knowing:
+
+- After `set-dest` (a `reinitialize`) the sensor reports `INITIALIZING` and sends no data for
+  about 15 to 20 s. The tool's read-back is of the configuration, which is right at once: `set`
+  does not mean data is flowing yet.
+- After the override the `ipv4.link_local` address was missing from `system/network` for
+  some seconds (under 20) and then back; the tool reads the netmask from the override first, so
+  its answer did not change.
+- The sensor's `initialization_id` (in its metadata) goes up by one at every `reinitialize`;
+  nothing else in the metadata changed.
+
 ## Not proven, and limits
 
-Nothing here has met a real sensor. In particular a real sensor must confirm:
+One model on one firmware has met this tool (above). A real sensor must still confirm:
 
 - **Firmware 3.1 and later.** The tool reads and writes the configuration with the `sensor/cmd`
   calls, which the SDK uses only before firmware 3.1; from 3.1 the SDK uses
@@ -101,13 +143,14 @@ Nothing here has met a real sensor. In particular a real sensor must confirm:
   here. The fake sensor of this repository does not (404) when it reports such a firmware: every
   command of the tool then ends `no-answer` ("did not give its configuration") and nothing is
   written. The unit tests and the smoke test run the tool against firmware 2.3.0 and 2.5.3.
-- **Every manual path above**: that it exists on the firmware in use, the shape of its answer
-  (`ipv4.addr`, `ipv4.override`, `ethaddr`; `profile`, `port_data_set.port_state`), and that a
-  PUT takes a JSON string.
-- **The body of the override.** The tool sends `"<address>/<prefix>"`, the SDK's form
-  (`set_static_ip`). Whether the sensor applies it without a restart and keeps it over a power
-  cycle is not confirmed. A sensor that refuses the body ends the run `failed`; one that needs a
-  power cycle ends it `unverified` (there is no restart call here).
+- **Every manual path above on other firmware** (2.4, 3.0 and later): that it exists, the shape
+  of its answer, and that a PUT takes a JSON string. Confirmed on 2.5.3 only.
+- **The PTP profile PUT** (`PUT api/v1/time/ptp/profile`) and the two clock-source writes
+  (`set-ptp`, `set-time`): not sent to a real sensor. The profile read is confirmed.
+- **The override over a power cycle.** The sensor applied `"<address>/<prefix>"` without a
+  restart; that it keeps it over a power cycle was not tested (the sensor was not power-cycled),
+  and neither was `save_config_params` over one. A sensor that refuses the body ends the run
+  `failed`; one that needs a power cycle ends it `unverified` (there is no restart call here).
 - **The gateway.** The tool sets none. The SDK can on firmware 3.2 and later (the override as an
   object with `addr` and `gateway`, `sensor_http_imp.cpp:366-385`); the tool does not send that
   form.

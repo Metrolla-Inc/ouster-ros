@@ -4,6 +4,19 @@ Changelog
 
 [unreleased]
 ============
+* [Metrolla] For ``v0.15.1-metrolla.3``: in contract mode the lidar and IMU sockets take the sensor's own
+  datagrams only. The SDK listens on every address of the host, and on a product unit Fast DDS discovery
+  sends 504-byte datagrams to 127.0.0.1:7502, Ouster's default lidar port (participant 46 of domain 0); the
+  node read each as a broken lidar packet ("Unexpected udp packet length: 504", about 12 a second) and
+  reconfigured the sensor a second time at every start. The new ``os_driver`` parameter
+  ``metrolla_sensor_packets_only`` (default false, set by the contract for every live run) attaches a socket
+  filter that drops IPv4 datagrams from any other source (vendor change, ``docs/VENDOR_DIFF.md``). Found and
+  proven with a real OS1-64. Legacy mode and recording playback unchanged.
+* [Metrolla] The driver contract and ``sensor-tool`` have met a real sensor (an OS1-64 on firmware 2.5.3,
+  1024x20): ten minutes at 20.0 Hz with no frame lost and a clean log; ``probe``, ``get-net``, ``set-dest``
+  and ``set-net`` read, set, read back and restored. The sensor's own answers are now a unit-test fixture
+  (``tests/unit/real``). ``docs/METROLLA_DRIVER_CONTRACT.md`` and ``docs/sensor-tool.md``, "Proven on a real
+  sensor", say what was and was not run; no tool code changed.
 * [Metrolla] Recording playback in the driver contract, for ``v0.15.1-metrolla.2``: with
   ``RECORDING_FILE`` (a classic pcap under ``/var/lib/metrolla/recordings/``), ``RECORDING_FORMAT=pcap``
   and ``RECORDING_METADATA`` (the sensor metadata JSON, legacy or current format) the image replays the
