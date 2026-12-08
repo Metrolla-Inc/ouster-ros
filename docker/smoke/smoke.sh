@@ -14,7 +14,8 @@
 #      no-new-privileges, host network and IPC) against the fake sensor: PointCloud2 on the
 #      contract's topic and frame, stamps, organized size, every pixel, the sensor configured
 #      with the contract's ports, time mode and destination and nothing else changed on it; clean
-#      stop on SIGTERM (exit 0). The fake sensor reports firmware 2.5.3 (the SDK's pre-3.1 HTTP
+#      stop on SIGTERM (exit 0). During run 4a another program sends 504-byte datagrams to
+#      127.0.0.1:7502 and 7503 (as Fast DDS discovery does on a product unit): none is read. The fake sensor reports firmware 2.5.3 (the SDK's pre-3.1 HTTP
 #      API), 3.1.0 (the staged-configuration API) or 3.2.0 (scans with the WINDOW field), and
 #      2.3.0 for the firmware floor (5).
 #   6. sensor-tool (docs/sensor-tool.md) is in the image and runs with the host's own container
@@ -63,6 +64,7 @@ stop_fake() {
 }
 cleanup() {
     stop_fake
+    if [[ -n "${FOREIGN:-}" ]]; then kill "$FOREIGN" 2>/dev/null || true; fi
     docker rm -f "$NAME" "$NAME-count" "$NAME-net" >/dev/null 2>&1 || true
     sudo ip addr del "$SENSOR_IP/32" dev lo >/dev/null 2>&1 || true
     sudo ip addr del "$HOST_ALIAS/32" dev lo >/dev/null 2>&1 || true
@@ -286,6 +288,27 @@ echo "== 4a. contract run: defaults (TIME_MODE host, automatic destination), SEN
 CONTRACT_ENV=(-e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=ouster-os2-128 -e "SENSOR_IP=$SENSOR_IP"
               -e SENSOR_ID=east)
 start_fake contract "$FW_NEW_API"
+# Another program's datagrams on the data ports for the whole run, the sensor's start included: on
+# a product unit Fast DDS discovery sends 504-byte datagrams to 127.0.0.1:7502 (participant 46 of
+# domain 0). The node must read none of them (metrolla_sensor_packets_only, docs/VENDOR_DIFF.md).
+udp_in_errors() { awk '/^Udp: [0-9]/ {print $4}' /proc/net/snmp; }
+ERRORS_BEFORE=$(udp_in_errors)
+python3 - > "$WORK/foreign.count" <<'PY' &
+import signal, socket, sys, time
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("127.0.0.1", 0))
+sent = 0
+try:
+    while True:
+        for port in (7502, 7503):
+            sock.sendto(bytes(504), ("127.0.0.1", port))
+            sent += 1
+        time.sleep(0.02)
+finally:
+    print(sent)
+PY
+FOREIGN=$!
 docker run -d --name "$NAME" "${RESTRICT[@]}" "${CONTRACT_ENV[@]}" "$IMAGE" > /dev/null
 sleep 3
 if [[ "$(docker inspect -f '{{.State.Running}}' "$NAME")" != true ]]; then
@@ -311,6 +334,21 @@ fi
 expect "contract: metadata written to /tmp/ouster/metadata.json" \
     docker exec "$NAME" test -s /tmp/ouster/metadata.json
 stop_and_expect_zero contract
+kill "$FOREIGN" 2>/dev/null || true
+wait "$FOREIGN" 2>/dev/null || true
+FOREIGN_SENT=$(cat "$WORK/foreign.count" 2>/dev/null || true)
+FOREIGN_DROPPED=$(( $(udp_in_errors) - ERRORS_BEFORE ))
+expect "contract: ${FOREIGN_SENT:-0} foreign datagrams were sent to 127.0.0.1:7502 and 7503 during the run" \
+    test "${FOREIGN_SENT:-0}" -ge 200
+expect "contract: the kernel dropped them at the data sockets (Udp InErrors +$FOREIGN_DROPPED)" \
+    test "$FOREIGN_DROPPED" -ge $(( ${FOREIGN_SENT:-0} / 2 ))
+expect "contract: the node says it reads the sensor's datagrams only" \
+    grep -q "reading datagrams from $SENSOR_IP only" "$WORK/contract.driver.log"
+if grep -E "Unexpected udp packet length|maximum number of allowed errors" "$WORK/contract.driver.log" | head -n 5 | grep .; then
+    fail "contract: the node read another program's datagrams (above)"
+else
+    ok "contract: no foreign datagram was read, and the sensor was not reconfigured over read errors"
+fi
 stop_fake
 grep -v -E 'fake-sensor: (GET|POST)' "$WORK/contract.fake.log" || true
 if python3 - "$WORK/contract.fake.json" "$SENSOR_IP" <<'PY'
