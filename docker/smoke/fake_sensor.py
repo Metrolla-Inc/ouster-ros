@@ -21,9 +21,10 @@ TIME_FROM_SYNC_PULSE_IN, TIME_FROM_PTP_1588; ouster_client/src/types.cpp:46-50):
 is answered 400 and nothing is staged. Every request is logged.
 
 Also what docker/sensor_tool.py uses beyond the SDK's calls, as Ouster's firmware manual describes
-them (as recalled; no real sensor has confirmed this fake): api/v1/system/network, PUT
-api/v1/system/network/ipv4/override (a JSON string "<address>/<prefix>"), api/v1/time/ptp and PUT
-api/v1/time/ptp/profile. The unit tests of the tool (tests/unit/test_sensor_tool.py) run this
+them (as recalled): api/v1/system/network, PUT api/v1/system/network/ipv4/override (a JSON string
+"<address>/<prefix>"), api/v1/time/ptp and PUT api/v1/time/ptp/profile. A real OS1-64 on firmware
+2.5.3 answers the two reads in this shape and takes the override this way (tests/unit/real,
+docs/sensor-tool.md); the profile PUT is still unconfirmed. The unit tests of the tool (tests/unit/test_sensor_tool.py) run this
 handler on loopback addresses and set `Sensor.address` and `Sensor.faults`; the smoke test sets
 neither, and what it gets is unchanged.
 

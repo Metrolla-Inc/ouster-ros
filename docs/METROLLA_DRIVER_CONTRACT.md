@@ -56,7 +56,19 @@ node still always writes `signal_multiplier` 1, `phase_lock_enable` false, `phas
 the sensor is unreachable instead of sitting unconfigured), `pub_static_tf: true`
 (`<sensor frame>` to lidar and IMU frames), `auto_start: true`, the sensor's own lidar mode and
 packet profile (`lidar_mode` and `udp_profile_lidar` empty), `point_type: original`, organized and
-destaggered clouds, best-effort (sensor data) QoS.
+destaggered clouds, best-effort (sensor data) QoS, and `metrolla_sensor_packets_only: true` (a
+Metrolla parameter of the node, added by the contract next to `auto_start`).
+
+**Another program's datagrams.** The SDK listens for the sensor's data on every address of the
+host, so a datagram from any other source to the data port would be read as a broken packet. On
+a product unit Fast DDS discovery sends such datagrams to 127.0.0.1:7502, the default lidar
+port (participant 46 of domain 0: 7400 + 10 + 2 x 46), about 12 a second on a unit running a product
+stack. With `metrolla_sensor_packets_only` the kernel drops every IPv4 datagram on the two
+data ports whose source is not `SENSOR_IP`, and the node logs "Data ports 7502/7503: reading
+datagrams from 192.168.1.201 only". So `DATA_PORT` needs no change on a product unit; images
+before `v0.15.1-metrolla.3` log "Unexpected udp packet length: 504" continuously on 7502 and
+reconfigure the sensor a second time at start (docs/VENDOR_DIFF.md, "The sensor's datagrams
+only"); for those, a `DATA_PORT` outside 7410-7514 avoids it.
 
 Topics (namespace `/ouster` or `/<SENSOR_ID>`): `points` (PointCloud2, or `POINTCLOUD_TOPIC`),
 `points2` (second return, only with a dual-return profile on the sensor; not remapped), `imu`,
@@ -233,7 +245,9 @@ A third, build only (recording playback): `ouster-ros/CMakeLists.txt` links the 
 recording playback only (`os_pcap_node.cpp`): the replay is paced against an absolute schedule per
 pass instead of a relative sleep after each packet, which ran at about 0.92x real time. A fifth,
 behind the `os_cloud` parameter `metrolla_monotonic_stamps` that only recording playback sets:
-cloud stamps never go back after a partial frame.
+cloud stamps never go back after a partial frame. A sixth, behind the `os_driver` parameter
+`metrolla_sensor_packets_only` that every live contract run sets: the data sockets take the
+sensor's own datagrams only (below, "Another program's datagrams").
 
 ## Release tags
 
@@ -241,6 +255,41 @@ cloud stamps never go back after a partial frame.
 image workflow (`.github/workflows/build-and-push.yml`) pushes only for such a tag, from the tagged
 commit, and never over an existing image tag; any other `v*` tag is refused. `v1.0.0` stays the
 fleets' image until they are repinned after a bench run with a real sensor.
+
+## Proven on a real sensor
+
+8 Dec 2026, one sensor: an OS1-64 (`prod_line` OS-1-64-U02, part 840-102145-D, firmware v2.5.3;
+upgraded from 2.1.1, which the SDK refuses), mode 1024x20, `RNG19_RFL8_SIG16_NIR16`, IMU
+`LEGACY`, clock `TIME_FROM_INTERNAL_OSC`, on a 1 Gbit/s USB network port of an amd64 unit that
+was running a product stack (about 36 Fast DDS participants in domain 0) beside it. The image was
+`v0.15.1-metrolla.2` by its index digest, run alone as the product template runs it (host
+network and IPC, read-only root, tmpfs `/tmp`, `cap_drop: ALL`, the product's Fast DDS profile)
+in another DDS domain, with `LIDAR_MODEL=os1-64`, `SENSOR_IP`, `HOST_IP` and `DATA_PORT`.
+
+- **Ten minutes, `DATA_PORT=17502`:** 11,995 clouds in 600 s on `/ouster/points` (20.0 Hz by
+  their stamps, every gap between 45.8 and 54.3 ms), 1024 x 64, 48-byte points, frame
+  `os_lidar`; `/ouster/imu` at 99.99 Hz. On the wire over 611.9 s: 783,268 lidar datagrams
+  (1280.0/s, 9 IP fragments each), 12,239 frames with no frame id missing and none incomplete;
+  the capture dropped none; the host's `UdpRcvbufErrors` and `IpReasmFails` did not move. The
+  driver logged 18 lines, none a warning or an error.
+- **What the start wrote:** with the contract's values equal to the sensor's own, the
+  configuration read back from the sensor was byte-identical before and after (same sha256);
+  with another `DATA_PORT`, only `udp_port_lidar` and `udp_port_imu` changed, and nothing was
+  saved on the sensor. The sensor's `initialization_id` goes up at each start (a
+  `reinitialize`), and it sends no data for about 15 s after one.
+- **`DATA_PORT=7502` (the default) on that unit:** the unit's Fast DDS discovery reaches the
+  port; with `v0.15.1-metrolla.2` the clouds still came at the full rate, with a warning about
+  12 times a second and a second reconfiguration at start. With `metrolla_sensor_packets_only`
+  (`v0.15.1-metrolla.3`): 2,371 clouds in 120 s at 20.0 Hz, no gap, no frame missing, no
+  warning (above, "Another program's datagrams").
+- **Firmware 2.1.1** (before the upgrade): the driver cannot start, as documented (the SDK
+  needs 2.4).
+- A product unit's firewall must let the sensor's data in (the unit does that for a sensor in
+  its deployment file); a driver run by hand beside it sees no data until it does.
+
+Not done on that sensor: `TIME_MODE` other than `host` (no PTP grandmaster with a hardware clock
+on that network, no sync pulse), a power loss while running, arm64, a second sensor, and the
+product stack itself reading the clouds.
 
 ## Not proven (needs hardware)
 
@@ -255,7 +304,7 @@ handled: IPv6 fragments (the check reads IPv4 first fragments only).
 
 
 
-Certification needs a real sensor. Proven in CI only against a fake sensor that replays a real
+Beyond the one sensor above, everything is proven in CI only, against a fake sensor that replays a real
 OS-2-128 recording (recorded on firmware 2.3.0, from the Ouster SDK's test data), reports firmware
 2.5.3 or 3.1.0 to the driver and answers the SDK's HTTP calls: see TESTING.md. Not proven: the
 firmware of the fleet sensors (2.4.0 or later needed), a real sensor's HTTP API behaviour on each

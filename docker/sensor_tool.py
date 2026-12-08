@@ -84,8 +84,10 @@ ouster_sensor/src/sensor_http.cpp:57-62); this tool does not check the firmware.
 
 **The address and the PTP profile.** The SDK names the address paths (it has no call for PTP);
 the shape of the answers and the sensor's behaviour are from Ouster's firmware user manual (HTTP
-API v1), as recalled. The manual is not in this repository and **a real sensor must confirm
-every one of them**:
+API v1), as recalled; the manual is not in this repository. **One real sensor has confirmed
+part of it** (an OS1-64, OS-1-64-U02, on firmware 2.5.3, 8 Dec 2026; docs/sensor-tool.md, "Proven
+on a real sensor"): the two reads, the override, and the `sensor/cmd` configuration calls. The
+PTP profile PUT has not been sent to a real sensor:
 
 - `GET api/v1/system/network` (SDK sensor_http_imp.cpp:151-153): `ethaddr`, and `ipv4` with
   `addr` ("<address>/<prefix>"), `link_local` and `override` (null, or the static address).
@@ -93,7 +95,8 @@ every one of them**:
   sensor_http_imp.cpp:357-364, `set_static_ip`: "the static IP to set on the sensor in CIDR
   form", ouster_sensor/include/ouster/sensor_http.h:330-341). The sensor resets its network
   within about a second and then answers only at the new address. This tool sends
-  `"<address>/<prefix>"`, the SDK's form; no real sensor has confirmed it here.
+  `"<address>/<prefix>"`, the SDK's form; the OS1-64 on 2.5.3 took it and answered at the new
+  address about two seconds later, with no restart.
   A sensor that refuses the body answers an error, and the run ends `failed` with nothing changed.
   DELETE of the override returns the sensor to DHCP; this tool never sends it.
 - `GET api/v1/time/ptp` (`profile`, and `port_data_set.port_state`), and
@@ -113,8 +116,9 @@ Not possible, and said in the answer (`unsupported`) when it is asked for:
 - **the address of a sensor that does not show its network settings**: the same.
 
 A restart is not needed and there is no call for one here: `--no-reboot` changes nothing. The
-timescale is the grandmaster's and is not a sensor setting. None of this has been run against a
-real sensor.
+timescale is the grandmaster's and is not a sensor setting. Run against one real sensor (above):
+probe, get-net, set-dest, set-net and every dry run; set-ptp and set-time have written to the fake
+sensor only.
 """
 
 from __future__ import annotations
@@ -407,8 +411,8 @@ def run_tool(argv, vendor: str, sessions: Sessions, handlers: dict, extra=None, 
 PORTS = {"http": 80}
 SENSOR_INFO = "api/v1/sensor/metadata/sensor_info"  # SDK sensor_http_imp.cpp:47
 ACTIVE = "api/v1/sensor/cmd/get_config_param?args=active"  # SDK sensor_http_imp.cpp:55-57 (firmware before 3.1)
-NETWORK = "api/v1/system/network"  # SDK sensor_http_imp.cpp:152; its answer: the manual, as recalled
-PTP = "api/v1/time/ptp"  # the manual, as recalled
+NETWORK = "api/v1/system/network"  # SDK sensor_http_imp.cpp:152; its answer: the manual, and a real OS1-64 on 2.5.3
+PTP = "api/v1/time/ptp"  # the manual, and a real OS1-64 on 2.5.3
 READS = (SENSOR_INFO, ACTIVE, NETWORK, PTP)  # every path this tool reads
 SET_PARAM = "api/v1/sensor/cmd/set_config_param"  # SDK sensor_http_imp.cpp:73 (firmware before 3.1)
 REINITIALIZE = "api/v1/sensor/cmd/reinitialize"  # SDK sensor_http_imp.cpp:158 (firmware before 3.1)
