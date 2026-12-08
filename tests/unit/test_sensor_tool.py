@@ -16,7 +16,7 @@ import sys
 import threading
 import types
 import urllib.parse
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -26,6 +26,8 @@ import ouster_packets as op
 import sensor_tool
 
 TOOL = Path(__file__).resolve().parents[2] / "docker" / "sensor_tool.py"
+# What a real OS1-64 on firmware 2.5.3 answered to the tool's four reads, and what get-net said of it there.
+REAL = Path(__file__).resolve().parent / "real" / "os1-64-fw2.5.3.json"
 A, B = "127.0.60.1", "127.0.60.2"
 MASK = "255.0.0.0"
 KEYS = {"sensor_tool", "vendor", "command", "ip", "outcome", "exit_code", "message", "identity", "before", "wanted", "after",
@@ -130,7 +132,83 @@ def staged_blob(request: str) -> dict:
     return json.loads(urllib.parse.unquote(request.partition("args=.+")[2]))
 
 
+@pytest.fixture
+def real_sensor(monkeypatch):
+    """The recorded answers of a real sensor, served on a loopback address: (the record with its
+    address replaced by that one, the requests received). A GET of one of the recorded paths is
+    answered as the sensor answered it; anything else is refused and still listed."""
+    text = REAL.read_text()
+    record = json.loads(text.replace(json.loads(text)["address"], A))
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def answer(self):
+            requests.append(f"{self.command} {self.path}")
+            found = record["answers"].get(self.path.lstrip("/")) if self.command == "GET" else None
+            body = json.dumps(found if found is not None else {"error_code": "NotFound"}).encode()
+            self.send_response(200 if found is not None else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_PUT = do_POST = do_DELETE = answer  # noqa: N815 (http.server API)
+
+    server = ThreadingHTTPServer((A, 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    monkeypatch.setitem(sensor_tool.PORTS, "http", server.server_address[1])
+    # The host had an address in the sensor's /24 (the test host's loopback is a /8).
+    monkeypatch.setattr(sensor_tool, "source_address", lambda _ip: "127.0.60.254")
+    yield record, requests
+    server.shutdown()
+    server.server_close()
+
+
 # --- reading ----------------------------------------------------------------------------------------
+
+
+def test_a_real_os1_64_on_firmware_2_5_3_is_read_as_it_was_on_the_sensor(real_sensor):
+    """The answers are the sensor's own (tests/unit/real, 8 Dec 2026), so this pins what the fake
+    sensor only assumed: the shape of system/network (ipv4.addr, ipv4.override with the prefix,
+    ethaddr) and of time/ptp (profile, port_data_set.port_state), and that firmware 2.5.3 answers
+    the sensor/cmd configuration call."""
+    record, requests = real_sensor
+    answer, status = run(None, "get-net", "--ip", A, expect="reported")
+    assert status == 0
+    for key in ("identity", "after", "sessions", "warnings"):
+        assert answer[key] == record["get_net"][key], key
+    assert answer["identity"]["model"] == "OS-1-64-U02" and answer["identity"]["firmware"].endswith("v2.5.3+20240111055903")
+    assert answer["after"]["net"] == {"ip": A, "netmask": "255.255.255.0", "gateway": None, "static": True}
+    assert answer["after"]["ptp"]["status"] == "LISTENING"  # no grandmaster on that network
+    assert requests == [f"GET /{path}" for path in sensor_tool.READS]
+    answer, _ = run(None, "probe", "--ip", A, "--model", "os1-64", expect="reported")
+    assert answer["identity"] == record["get_net"]["identity"]
+    assert set(requests) == {f"GET /{path}" for path in sensor_tool.READS}
+
+
+@pytest.mark.parametrize("words,outcome,changed", [
+    (["set-dest", "--dest-ip", "192.168.1.1", "--data-port", "7502"], "unchanged", []),
+    (["set-dest", "--dest-ip", "192.168.1.1", "--data-port", "17502"], "changes", ["dest.data_port", "dest.imu_port"]),
+    (["set-dest", "--dest-ip", "192.168.1.250", "--data-port", "7602"], "changes", ["dest.ip", "dest.data_port", "dest.imu_port"]),
+    (["set-ptp", "--transport", "UDPv4", "--domain", "0", "--delay-mechanism", "E2E", "--timescale", "TAI"], "changes", ["ptp.clock_source"]),
+    (["set-time", "--source", "internal"], "unchanged", []),
+    (["set-net", "--new-ip", A, "--netmask", "255.255.255.0", "--gateway", "0.0.0.0"], "unchanged", []),
+    (["set-net", "--new-ip", B, "--netmask", "255.255.255.0", "--gateway", "0.0.0.0"], "changes", ["net.ip"]),
+])
+def test_dry_runs_on_the_real_sensors_answers_say_what_they_said_there(real_sensor, words, outcome, changed):
+    """Each of these was run against the sensor itself with the same result, and the writes they
+    announce were then made and read back there (docs/sensor-tool.md, "Proven on a real sensor")."""
+    _record, requests = real_sensor
+    answer, status = run(None, words[0], "--ip", A, *words[1:], "--dry-run", expect=outcome)
+    assert status == (2 if outcome == "changes" else 0)
+    assert answer["changed"] == changed and answer["unsupported"] == []
+    assert all(r.startswith("GET /") and r.removeprefix("GET /") in sensor_tool.READS for r in requests)
+
+
 
 
 def test_probe_and_get_net_beside_the_running_driver(fake, recording):

@@ -1,0 +1,151 @@
+{
+ "about": "The four reads of sensor-tool as a real Ouster OS1-64 answered them on 8 Dec 2026 (OS-1-64-U02, part 840-102145-D, firmware v2.5.3, mode 1024x20, RNG19_RFL8_SIG16_NIR16), and what get-net said of them on that sensor. The serial numbers, the MAC address and the link-local addresses are replaced; nothing else is changed.",
+ "address": "192.168.1.201",
+ "answers": {
+  "api/v1/sensor/cmd/get_config_param?args=active": {
+   "azimuth_window": [
+    0,
+    360000
+   ],
+   "columns_per_packet": 16,
+   "lidar_mode": "1024x20",
+   "multipurpose_io_mode": "OFF",
+   "nmea_baud_rate": "BAUD_9600",
+   "nmea_ignore_valid_char": 0,
+   "nmea_in_polarity": "ACTIVE_HIGH",
+   "nmea_leap_seconds": 0,
+   "operating_mode": "NORMAL",
+   "phase_lock_enable": false,
+   "phase_lock_offset": 0,
+   "signal_multiplier": 1,
+   "sync_pulse_in_polarity": "ACTIVE_HIGH",
+   "sync_pulse_out_angle": 360,
+   "sync_pulse_out_frequency": 1,
+   "sync_pulse_out_polarity": "ACTIVE_HIGH",
+   "sync_pulse_out_pulse_width": 10,
+   "timestamp_mode": "TIME_FROM_INTERNAL_OSC",
+   "udp_dest": "192.168.1.1",
+   "udp_port_imu": 7503,
+   "udp_port_lidar": 7502,
+   "udp_profile_imu": "LEGACY",
+   "udp_profile_lidar": "RNG19_RFL8_SIG16_NIR16"
+  },
+  "api/v1/sensor/metadata/sensor_info": {
+   "build_date": "2024-01-11T06:02:47Z",
+   "build_rev": "v2.5.3",
+   "image_rev": "ousteros-image-prod-aries-v2.5.3+20240111055903",
+   "initialization_id": 5431287,
+   "prod_line": "OS-1-64-U02",
+   "prod_pn": "840-102145-D",
+   "prod_sn": "992000000001",
+   "status": "RUNNING"
+  },
+  "api/v1/system/network": {
+   "carrier": true,
+   "duplex": "full",
+   "ethaddr": "bc:0f:a7:00:00:01",
+   "hostname": "os-992000000001",
+   "ipv4": {
+    "addr": "192.168.1.201/24",
+    "link_local": "169.254.0.1/16",
+    "override": "192.168.1.201/24"
+   },
+   "ipv6": {
+    "link_local": "fe80::be0f:a7ff:fe00:1/64"
+   },
+   "speed": 1000,
+   "speed_override": null
+  },
+  "api/v1/time/ptp": {
+   "current_data_set": {
+    "mean_path_delay": 0.0,
+    "offset_from_master": 0.0,
+    "steps_removed": 0
+   },
+   "parent_data_set": {
+    "gm_clock_accuracy": 254,
+    "gm_clock_class": 255,
+    "gm_offset_scaled_log_variance": 65535,
+    "grandmaster_identity": "bc0fa7.fffe.000001",
+    "grandmaster_priority1": 128,
+    "grandmaster_priority2": 128,
+    "observed_parent_clock_phase_change_rate": 2147483647,
+    "observed_parent_offset_scaled_log_variance": 65535,
+    "parent_port_identity": "bc0fa7.fffe.000001-0",
+    "parent_stats": 0
+   },
+   "port_data_set": {
+    "announce_receipt_timeout": 3,
+    "delay_mechanism": 1,
+    "log_announce_interval": 1,
+    "log_min_delay_req_interval": 0,
+    "log_min_pdelay_req_interval": 0,
+    "log_sync_interval": 0,
+    "peer_mean_path_delay": 0,
+    "port_identity": "bc0fa7.fffe.000001-1",
+    "port_state": "LISTENING",
+    "version_number": 2
+   },
+   "profile": "default",
+   "time_properties_data_set": {
+    "current_utc_offset": 37,
+    "current_utc_offset_valid": 0,
+    "frequency_traceable": 0,
+    "leap59": 0,
+    "leap61": 0,
+    "ptp_timescale": 1,
+    "time_source": 160,
+    "time_traceable": 0
+   },
+   "time_status_np": {
+    "cumulative_scaled_rate_offset": 0.0,
+    "gm_identity": "bc0fa7.fffe.000001",
+    "gm_present": false,
+    "gm_time_base_indicator": 0,
+    "ingress_time": 0,
+    "last_gm_phase_change": "0x0000'0000000000000000.0000",
+    "master_offset": 0,
+    "scaled_last_gm_phase_change": 0
+   }
+  }
+ },
+ "get_net": {
+  "after": {
+   "channel": "http",
+   "dest": {
+    "data_port": 7502,
+    "imu_port": 7503,
+    "ip": "192.168.1.1"
+   },
+   "net": {
+    "gateway": null,
+    "ip": "192.168.1.201",
+    "netmask": "255.255.255.0",
+    "static": true
+   },
+   "ptp": {
+    "clock_source": "internal",
+    "delay_mechanism": "E2E",
+    "domain": null,
+    "profile": "1588v2",
+    "sensor_profile": "default",
+    "status": "LISTENING",
+    "transport": "UDPv4"
+   }
+  },
+  "exit_code": 0,
+  "identity": {
+   "firmware": "ousteros-image-prod-aries-v2.5.3+20240111055903",
+   "mac": "bc:0f:a7:00:00:01",
+   "model": "OS-1-64-U02",
+   "serial": "992000000001",
+   "vendor": "ouster"
+  },
+  "outcome": "reported",
+  "sessions": {
+   "http": 4,
+   "max_concurrent": 1
+  },
+  "warnings": []
+ }
+}
