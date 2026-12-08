@@ -250,5 +250,9 @@ exit 0
     min_distance: -1
     # Added by the contract: the node starts itself (configure, activate), no launch file.
     auto_start: true
+    # Added by the contract: the data ports take the sensor's own datagrams only (a
+    # Metrolla parameter, docs/VENDOR_DIFF.md). Another program's packets to the same
+    # port on this host (Fast DDS discovery reaches 7502) are dropped by the kernel.
+    metrolla_sensor_packets_only: true
 # exec: /opt/ros2_ws/install/ouster_ros/lib/ouster_ros/os_driver --ros-args -r __ns:=/ouster -r __node:=os_driver --params-file /tmp/ouster/driver_params.yaml
 --- stderr

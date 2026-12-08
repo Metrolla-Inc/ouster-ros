@@ -207,8 +207,24 @@ def test_render_sets_every_contract_key_once_and_keeps_vendor_defaults():
         if key not in wanted:
             assert p[key] == vendor[key], f"{key} changed"
     assert p["auto_start"] == "true"
-    assert set(p) == set(vendor) | {"auto_start"}
+    assert p["metrolla_sensor_packets_only"] == "true"
+    assert set(p) == set(vendor) | {"auto_start", "metrolla_sensor_packets_only"}
     assert text.count("/**:") == 1 and "ouster/os_driver:" not in text
+
+
+def test_live_data_ports_take_the_sensors_own_datagrams_only():
+    """Found on a product unit with a real OS1-64 (8 Dec 2026): the unit's own Fast DDS discovery
+    reaches 127.0.0.1:7502, the default lidar port, and the node read each such datagram as a
+    lidar packet of the wrong length. The contract turns the node's source filter on, always, and
+    the vendor's file knows nothing of it (so legacy mode is as it was)."""
+    for extra in ({}, {"DATA_PORT": "7600"}, {"HOST_IP": "192.168.1.100/24", "TIME_MODE": "ptp"}):
+        lines = render(env(**extra)).splitlines()
+        assert lines.count("    metrolla_sensor_packets_only: true") == 1, extra
+        assert lines.index("    metrolla_sensor_packets_only: true") > lines.index("    auto_start: true")
+    assert "metrolla_sensor_packets_only" not in VENDOR_PARAMS.read_text()
+    source = VENDOR_PARAMS.read_text().rstrip("\n") + "\n    metrolla_sensor_packets_only: false\n"
+    with pytest.raises(oe.BrokenImage, match="already sets metrolla_sensor_packets_only"):
+        oe.render_params(oe.parse(BASE), source)
 
 
 def test_contract_settings_are_the_documented_ones():

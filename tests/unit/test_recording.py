@@ -794,6 +794,11 @@ def test_monotonic_stamps_never_rendered_live():
     assert "metrolla_monotonic_stamps" not in VENDOR_PARAMS.read_text()
 
 
+def test_the_source_filter_is_never_rendered_for_a_recording(fixtures):
+    """No socket is opened in recording playback, and os_pcap_driver's nodes do not declare it."""
+    assert "metrolla_sensor_packets_only" not in oe.render(oe.parse(BASE), str(VENDOR_PARAMS))
+
+
 def test_monotonic_stamps_parameter_wiring():
     """os_cloud declares the parameter (default false) and passes it to the handler; the live
     driver and the image node create their handlers without it (false: unchanged)."""

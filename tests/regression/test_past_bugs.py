@@ -278,3 +278,60 @@ def test_the_guard_check_fails_on_the_vendor_code():
                     "\n", text, flags=re.S)
     assert vendor != text
     assert check_monotonic_guard(vendor) != []
+
+
+def check_data_sockets_take_the_sensor_only(source: str) -> list[str]:
+    """Bug (found 8 Dec 2026 with a real OS1-64 on a product unit): the SDK binds the lidar and IMU
+    sockets to every address of the host, and Fast DDS discovery on the same host sends 504-byte
+    datagrams to 127.0.0.1:7502 (7400 + 10 + 2 x 46: participant 46 of domain 0, inside the 53 the
+    product's profile pings). The node read each as a lidar packet of the wrong length: about 12
+    warnings a second ("Unexpected udp packet length: 504"), and while the sensor was still
+    initializing 60 of them in a row made it reconfigure the sensor again. Fixed with a socket
+    filter on both data sockets that passes IPv4 datagrams from the sensor's address only."""
+    code = re.sub(r"//[^\n]*", "", source)
+    problems = []
+    m = re.search(r"bool accept_only_from\(int fd, const std::string& sensor_ipv4\) \{(.*?)\n\}\n", code, re.S)
+    if not m:
+        return ["no accept_only_from"]
+    body = m.group(1)
+    for needed in ("inet_pton(AF_INET", "SKF_NET_OFF + 12", "ntohl(addr.s_addr)", "SO_ATTACH_FILTER",
+                   "BPF_STMT(BPF_RET | BPF_K, 0)"):
+        if needed not in body:
+            problems.append(f"accept_only_from: no {needed}")
+    if 'declare_parameter("metrolla_sensor_packets_only", false)' not in code:
+        problems.append("metrolla_sensor_packets_only is not declared with default false")
+    m = re.search(r"OusterSensor::create_sensor_client\((.*?)\n\}\n", code, re.S)
+    client = m.group(1) if m else ""
+    for needed in ('get_parameter("metrolla_sensor_packets_only").as_bool()',
+                   "accept_only_from(ouster::sdk::sensor::get_lidar_socket_fd(*cli), hostname)",
+                   "accept_only_from(ouster::sdk::sensor::get_imu_socket_fd(*cli), hostname)"):
+        if needed not in client:
+            problems.append(f"create_sensor_client: no {needed}")
+    return problems
+
+
+def test_data_sockets_take_the_sensors_datagrams_only():
+    assert check_data_sockets_take_the_sensor_only((REPO / "ouster-ros/src/os_sensor_node.cpp").read_text()) == []
+    # The two accessors the node declares are the SDK's own (client.cpp, extern, in no header).
+    client = (REPO / "ouster-ros/ouster-sdk/ouster_sensor/src/client.cpp").read_text()
+    assert "extern SOCKET get_lidar_socket_fd(Client& cli) { return cli.lidar_fd; }" in client
+    assert "extern SOCKET get_imu_socket_fd(Client& cli) { return cli.imu_fd; }" in client
+
+
+def test_the_source_filter_check_fails_on_the_vendor_code():
+    """The vendor's node: no filter function, no parameter, no call (each removed from today's file)."""
+    text = (REPO / "ouster-ros/src/os_sensor_node.cpp").read_text()
+    no_filter = re.sub(r"bool accept_only_from\(int fd.*?\n\}\n", "", text, flags=re.S)
+    no_parameter = text.replace('    declare_parameter("metrolla_sensor_packets_only", false);\n', "")
+    no_call = re.sub(r'\n    if \(get_parameter\("metrolla_sensor_packets_only"\)\.as_bool\(\)\) \{.*?\n    \}\n', "\n", text, flags=re.S)
+    for vendor in (no_filter, no_parameter, no_call):
+        assert vendor != text
+        assert check_data_sockets_take_the_sensor_only(vendor) != []
+
+
+def test_dds_discovery_reaches_the_default_lidar_port():
+    """The arithmetic of the bug, so the next port chosen as a default is checked against it: Fast DDS
+    participant n of domain d listens for discovery on 7400 + 250 d + 10 + 2 n."""
+    ports = {7400 + 10 + 2 * n for n in range(53)}  # domain 0, the product profile's maxInitialPeersRange
+    assert 7502 in ports and 7503 not in ports and max(ports) == 7514
+
