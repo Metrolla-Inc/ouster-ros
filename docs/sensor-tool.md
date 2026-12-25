@@ -54,6 +54,10 @@ before anything is sent.
 | `set-ptp` | `timestamp_mode: TIME_FROM_PTP_1588` the same way; and, when the transport or the delay mechanism differs, `PUT api/v1/time/ptp/profile` | UDPv4 + E2E is `default`, L2 + P2P is `gptp`, L2 + E2E is `default-l2-relaxed`. A profile that already has the transport and delay asked for is kept (`automotive-slave` for L2 + P2P). `unsupported`: a domain other than 0; P2P over UDPv4 (E2E is set); transport and delay on a sensor that does not show its profile. The timescale is the grandmaster's, not a sensor setting |
 | `set-time` | `timestamp_mode` alone, the same way as `set-ptp` writes it (staged whole; `reinitialize`; `save_config_params`): `internal` is `TIME_FROM_INTERNAL_OSC`, `sync-pulse` is `TIME_FROM_SYNC_PULSE_IN`, `ptp` is `TIME_FROM_PTP_1588` | puts a clock source back: `changed` is `["ptp.clock_source"]`. The PTP profile is not touched (`--source ptp` says so in `warnings`; transport and delay are `set-ptp`'s). `unsupported` (setting `ptp.clock_source`), nothing sent: a sensor whose configuration shows no `timestamp_mode` |
 
+`get-net` reports how the sensor scans as `scan.lidar_mode` (`1024x20`: 1024 columns, 20 turns a second), from the
+same configuration call, or `null` when the sensor does not say it. No command sets it. metrolla-edge chooses the
+perception profile by it; a host that does not know `scan` leaves it out.
+
 `get-net` reports `ptp.clock_source` as `ptp`, `internal` or `sync-pulse`, the firmware's own
 profile name as `ptp.sensor_profile`, and `ptp.domain` as `null` (no call reads it).
 
