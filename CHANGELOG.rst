@@ -4,6 +4,9 @@ Changelog
 
 [unreleased]
 ============
+* [Metrolla] For the image after ``v0.15.1-metrolla.3``: ``sensor-tool get-net`` reports the sensor's scan mode
+  as ``scan.lidar_mode`` (``1024x20``), read from the configuration it already fetched, so metrolla-edge can say
+  when an OS1-64 at 20 Hz runs the 10 Hz perception profile (A-77). Read only; no other answer changes.
 * [Metrolla] For ``v0.15.1-metrolla.3``: in contract mode the lidar and IMU sockets take the sensor's own
   datagrams only. The SDK listens on every address of the host, and on a product unit Fast DDS discovery
   sends 504-byte datagrams to 127.0.0.1:7502, Ouster's default lidar port (participant 46 of domain 0); the

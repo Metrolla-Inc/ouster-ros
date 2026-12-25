@@ -49,6 +49,9 @@ at ouster-ros/ouster-sdk (directories ouster_sensor/src and ouster_client/src):
   so for an automatic destination).
 - The IMU port is the data port plus one: this repository's driver contract, docker/ouster_env.py
   ("the IMU port is DATA_PORT + 1").
+- `lidar_mode` ("<columns>x<rate>", such as `1024x20`: 20 turns a second) is read from the same active
+  parameters (SDK ouster_client/src/metadata.cpp, types.cpp) and reported as `scan.lidar_mode`, null when the
+  sensor does not say it. This tool never sets it.
 
 **set-time** (not a command of interface version 1; proposed for version 2) sets the clock
 source and nothing else, so that a clock source this unit changed can be put back from the unit:
@@ -601,6 +604,9 @@ def read_all(run: Run, ip: str):
             # what was asked, so a domain taken from the table would be a claim nobody checked.)
     except (Refusal, NoAnswer):
         pass  # reported as not known; set-ptp then says what it cannot set
+    # How it scans, reported and never set here: metrolla-edge picks the perception profile by it (A-77). Not in the
+    # interface's own blocks; a host that does not know `scan` leaves it out.
+    state["scan"] = {"lidar_mode": _text(active.get("lidar_mode"), 20)}
     state["channel"] = "http"
     state["dest"]["_active"] = active
     return identity, state
