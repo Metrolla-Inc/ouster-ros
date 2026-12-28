@@ -50,8 +50,11 @@ at ouster-ros/ouster-sdk (directories ouster_sensor/src and ouster_client/src):
 - The IMU port is the data port plus one: this repository's driver contract, docker/ouster_env.py
   ("the IMU port is DATA_PORT + 1").
 - `lidar_mode` ("<columns>x<rate>", such as `1024x20`: 20 turns a second) is read from the same active
-  parameters (SDK ouster_client/src/metadata.cpp, types.cpp) and reported as `scan.lidar_mode`, null when the
-  sensor does not say it. This tool never sets it.
+  parameters: the key `$.config_params.lidar_mode` (SDK ouster_client/src/metadata.cpp:112, 204-208), written
+  as columns "x" frames a second (types.cpp:292-294, 492-494); the SDK's modes are 512x10, 512x20, 1024x10,
+  1024x20, 2048x10 and 4096x5 (types.cpp:243-248). It is reported as the sensor says it, as `scan.lidar_mode`
+  in every state block (get-net's `after`, a set command's `before` and `after`), null when the sensor does
+  not say it. This tool never sets it: the driver keeps the sensor's own mode (docker/ouster_env.py).
 
 **set-time** (not a command of interface version 1; proposed for version 2) sets the clock
 source and nothing else, so that a clock source this unit changed can be put back from the unit:
@@ -604,8 +607,9 @@ def read_all(run: Run, ip: str):
             # what was asked, so a domain taken from the table would be a claim nobody checked.)
     except (Refusal, NoAnswer):
         pass  # reported as not known; set-ptp then says what it cannot set
-    # How it scans, reported and never set here: metrolla-edge picks the perception profile by it (A-77). Not in the
-    # interface's own blocks; a host that does not know `scan` leaves it out.
+    # How it scans, reported and never set here. metrolla-edge compares its rate with the perception profile the unit
+    # runs and warns on a mismatch (A-77: `sensors add` and doctor's scan-rate check); it never switches the profile.
+    # Not in the interface's own blocks; a host that does not know `scan` leaves it out.
     state["scan"] = {"lidar_mode": _text(active.get("lidar_mode"), 20)}
     state["channel"] = "http"
     state["dest"]["_active"] = active

@@ -55,8 +55,10 @@ before anything is sent.
 | `set-time` | `timestamp_mode` alone, the same way as `set-ptp` writes it (staged whole; `reinitialize`; `save_config_params`): `internal` is `TIME_FROM_INTERNAL_OSC`, `sync-pulse` is `TIME_FROM_SYNC_PULSE_IN`, `ptp` is `TIME_FROM_PTP_1588` | puts a clock source back: `changed` is `["ptp.clock_source"]`. The PTP profile is not touched (`--source ptp` says so in `warnings`; transport and delay are `set-ptp`'s). `unsupported` (setting `ptp.clock_source`), nothing sent: a sensor whose configuration shows no `timestamp_mode` |
 
 `get-net` reports how the sensor scans as `scan.lidar_mode` (`1024x20`: 1024 columns, 20 turns a second), from the
-same configuration call, or `null` when the sensor does not say it. No command sets it. metrolla-edge chooses the
-perception profile by it; a host that does not know `scan` leaves it out.
+same configuration call, as the sensor says it, or `null` when it does not say it; a set command's `before` and
+`after` carry it too. No command sets it (the driver keeps the sensor's own mode). metrolla-edge compares its rate
+with the perception profile the unit runs and warns when they differ, at `sensors add` and in `metroctl doctor`'s
+`scan-rate` check (A-77); it never switches the profile itself. A host that does not know `scan` leaves it out.
 
 `get-net` reports `ptp.clock_source` as `ptp`, `internal` or `sync-pulse`, the firmware's own
 profile name as `ptp.sensor_profile`, and `ptp.domain` as `null` (no call reads it).
@@ -85,6 +87,7 @@ in `ouster_client/src`); a unit test checks the cited lines still say this:
 | the active set is staged whole, then `reinitialize`, then `save_config_params` to persist | `client.cpp:309-394` (`set_config`), lines 377-390 |
 | `udp_ip` beside `udp_dest` on firmware that has it | `client.cpp:361-363`; `metadata.cpp:319-324` |
 | the keys `udp_dest`, `udp_port_lidar`, `udp_port_imu`, `timestamp_mode` | `metadata.cpp:315-336`, `types.cpp:460-490` |
+| the key `lidar_mode`, written `<columns>x<frames a second>`; the SDK's six modes, 512x10 to 4096x5 (reported, never set) | `metadata.cpp:112`, `204-208`; `types.cpp:292-294`, `492-494`, `243-248` |
 | `TIME_FROM_PTP_1588` and the other clock sources: the three `set-time` writes | `types.cpp:46-50` |
 | the keys a sync pulse input has besides `timestamp_mode` (`sync_pulse_in_polarity`, `nmea_*`), which the tool does not read or set | `types.cpp:539-559` |
 | `prod_line`, `prod_sn`, `image_rev` | `sensor_info.cpp:297-301` |
@@ -139,6 +142,10 @@ Seen on that sensor and worth knowing:
 ## Not proven, and limits
 
 One model on one firmware has met this tool (above). A real sensor must still confirm:
+
+- **`scan.lidar_mode` from the tool itself.** It was added after the run above. The sensor's
+  recorded configuration has `lidar_mode` `1024x20`, and the replay of it (`tests/unit/real`)
+  reports that; no image with it has read a sensor yet.
 
 - **Firmware 3.1 and later.** The tool reads and writes the configuration with the `sensor/cmd`
   calls, which the SDK uses only before firmware 3.1; from 3.1 the SDK uses
