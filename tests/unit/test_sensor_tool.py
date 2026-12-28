@@ -95,7 +95,7 @@ def hostd_accepts(status: int, output: str, command: str) -> dict:
         assert answer[key] is None or isinstance(answer[key], dict)
     for key in ("before", "after"):
         if answer[key] is not None:
-            assert set(answer[key]) == {"net", "dest", "ptp", "channel"} and answer[key]["channel"] == "http"
+            assert set(answer[key]) == {"net", "dest", "ptp", "scan", "channel"} and set(answer[key]["scan"]) == {"lidar_mode"} and answer[key]["channel"] == "http"
             assert {"ip", "netmask", "gateway"} <= set(answer[key]["net"]) and {"ip", "data_port"} <= set(answer[key]["dest"])
             assert {"clock_source", "profile", "transport", "domain", "status"} <= set(answer[key]["ptp"])
     assert answer["identity"] is None or set(answer["identity"]) == {"vendor", "model", "serial", "mac", "firmware"}
@@ -179,8 +179,12 @@ def test_a_real_os1_64_on_firmware_2_5_3_is_read_as_it_was_on_the_sensor(real_se
     record, requests = real_sensor
     answer, status = run(None, "get-net", "--ip", A, expect="reported")
     assert status == 0
-    for key in ("identity", "after", "sessions", "warnings"):
+    for key in ("identity", "sessions", "warnings"):
         assert answer[key] == record["get_net"][key], key
+    # The record is what the tool said on that day, before it reported the scan mode (A-77); the sensor's own
+    # configuration, recorded with it, has the mode, and the answer is that one.
+    mode = record["answers"][sensor_tool.ACTIVE]["lidar_mode"]
+    assert mode == "1024x20" and answer["after"] == {**record["get_net"]["after"], "scan": {"lidar_mode": mode}}
     assert answer["identity"]["model"] == "OS-1-64-U02" and answer["identity"]["firmware"].endswith("v2.5.3+20240111055903")
     assert answer["after"]["net"] == {"ip": A, "netmask": "255.255.255.0", "gateway": None, "static": True}
     assert answer["after"]["ptp"]["status"] == "LISTENING"  # no grandmaster on that network
@@ -223,9 +227,26 @@ def test_probe_and_get_net_beside_the_running_driver(fake, recording):
         "dest": {"ip": None, "data_port": 7502, "imu_port": 7503},
         "ptp": {"clock_source": "internal", "profile": "1588v2", "transport": "UDPv4", "domain": None, "status": "SLAVE",
                 "delay_mechanism": "E2E", "sensor_profile": "default"},
+        "scan": {"lidar_mode": recording.meta["lidar_mode"]},
         "channel": "http"}
     assert answer["sessions"] == {"http": 4, "max_concurrent": 1} and answer["warnings"] == []
     assert writes(sensor) == [] and len(sensor.requests) == 8
+
+
+@pytest.mark.parametrize("said,reported", [
+    *((mode, mode) for mode in ("512x10", "512x20", "1024x10", "1024x20", "2048x10", "4096x5")),  # the SDK's six
+    (" 1024x20 ", "1024x20"), ("", None), (None, None), (20, None), ({"columns": 1024}, None)])
+def test_the_scan_mode_is_reported_and_null_when_the_sensor_does_not_say_it(fake, said, reported):
+    """metrolla-edge compares its rate with the perception profile the unit runs and warns when they differ (A-77:
+    `sensors add <model>@<ip>`, `metroctl doctor`'s scan-rate check); it reads `after.scan.lidar_mode` and needs the
+    sensor's own text."""
+    sensor = fake(at=A)
+    sensor.active["lidar_mode"] = said
+    if said is None:
+        del sensor.active["lidar_mode"]
+    answer, _ = run(sensor, "get-net", "--ip", A, expect="reported")
+    assert answer["after"]["scan"] == {"lidar_mode": reported}
+    assert writes(sensor) == []
 
 
 def test_an_address_that_is_not_static_is_said(fake):
@@ -329,6 +350,7 @@ def test_set_dest_changes_only_the_destination_and_is_idempotent(fake):
     assert answer["changed"] == ["dest.ip", "dest.data_port", "dest.imu_port"]
     assert answer["before"]["dest"] == {"ip": None, "data_port": 7502, "imu_port": 7503}
     assert answer["wanted"] == {"dest": {"ip": "127.0.0.77", "data_port": 2368, "imu_port": 2369}} == {"dest": answer["after"]["dest"]}
+    assert answer["before"]["scan"] == answer["after"]["scan"] == {"lidar_mode": before["lidar_mode"]}  # reported, never set (A-77)
     sent = writes(sensor)
     assert [r.partition("?")[0] for r in sent] == ["GET /api/v1/sensor/cmd/set_config_param", "GET /api/v1/sensor/cmd/reinitialize",
                                                   "GET /api/v1/sensor/cmd/save_config_params"]
@@ -803,6 +825,13 @@ def test_the_sources_cited_are_where_the_tool_says():
     metadata = "ouster_client/src/metadata.cpp"
     assert all(f"$.config_params.{key}" in lines(metadata, 315, 336) for key in sensor_tool.SETTABLE)
     assert "udp_ip" in lines(metadata, 319, 324)
+    # scan.lidar_mode (A-77): the key, the "<columns>x<fps>" form, and the SDK's six modes
+    assert 'lidar_mode_string_{"$.config_params.lidar_mode"}' in lines(metadata, 112, 112)
+    assert "lidar_mode_string_, config.lidar_mode" in lines(metadata, 204, 208) and "lidar_mode_of_string" in lines(metadata, 204, 208)
+    assert 'std::to_string(mode.columns) + "x" + std::to_string(mode.fps)' in lines(types_cpp, 292, 294)
+    assert 'root["lidar_mode"] = to_string(config.lidar_mode.value())' in lines(types_cpp, 492, 494)
+    modes = lines(types_cpp, 243, 248)
+    assert all(f"LidarMode::_{c}x{f} = {{{c}, {f}}}" in modes for c, f in ((512, 10), (512, 20), (1024, 10), (1024, 20), (2048, 10), (4096, 5)))
     client = "ouster_sensor/src/client.cpp"
     assert "bool set_config(" in lines(client, 309, 309) and "return true;" in lines(client, 309, 394)
     assert 'set_config_param(".", config_params_str' in lines(client, 377, 383) and "reinitialize(" in lines(client, 385, 385)
