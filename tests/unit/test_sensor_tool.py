@@ -238,7 +238,8 @@ def test_probe_and_get_net_beside_the_running_driver(fake, recording):
     (" 1024x20 ", "1024x20"), ("", None), (None, None), (20, None), ({"columns": 1024}, None)])
 def test_the_scan_mode_is_reported_and_null_when_the_sensor_does_not_say_it(fake, said, reported):
     """metrolla-edge compares its rate with the perception profile the unit runs and warns when they differ (A-77:
-    sensors add, doctor's scan-rate check); it reads `after.scan.lidar_mode` and needs the sensor's own text."""
+    `sensors add <model>@<ip>`, `metroctl doctor`'s scan-rate check); it reads `after.scan.lidar_mode` and needs the
+    sensor's own text."""
     sensor = fake(at=A)
     sensor.active["lidar_mode"] = said
     if said is None:

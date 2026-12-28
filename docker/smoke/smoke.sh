@@ -445,6 +445,8 @@ import json, sys
 answer = json.loads(sys.argv[1])
 assert (answer["outcome"], answer["identity"]["model"], answer["after"]["net"]["ip"]) == ("reported", "OS-2-128", sys.argv[2])
 assert answer["after"]["dest"]["data_port"] == 7502 and answer["sessions"]["max_concurrent"] == 1
+# A-77: the scan mode as the fake sensor says it (the recording, OS-2-128-U1_v2.3.0_1024x10); metrolla-edge reads it.
+assert answer["after"]["scan"] == {"lidar_mode": "1024x10"}, answer["after"].get("scan")
 ' "$tool_out" "$SENSOR_IP"
 tool_out=$("${TOOL[@]}" set-dest --ip "$SENSOR_IP" --dest-ip "$HOST_ALIAS" --data-port 7600) && tool_code=0 || tool_code=$?
 expect "sensor-tool refuses a write without --driver-stopped (exit $tool_code)" test "$tool_code" = 1

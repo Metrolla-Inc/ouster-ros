@@ -608,7 +608,8 @@ def read_all(run: Run, ip: str):
     except (Refusal, NoAnswer):
         pass  # reported as not known; set-ptp then says what it cannot set
     # How it scans, reported and never set here. metrolla-edge compares its rate with the perception profile the unit
-    # runs and warns on a mismatch (A-77: `sensors add` and doctor's scan-rate check); it never switches the profile.
+    # runs and warns on a mismatch (A-77: `sensors add <model>@<ip>` and `metroctl doctor`'s scan-rate check); it never
+    # switches the profile.
     # Not in the interface's own blocks; a host that does not know `scan` leaves it out.
     state["scan"] = {"lidar_mode": _text(active.get("lidar_mode"), 20)}
     state["channel"] = "http"

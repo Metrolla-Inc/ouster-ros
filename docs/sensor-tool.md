@@ -57,8 +57,10 @@ before anything is sent.
 `get-net` reports how the sensor scans as `scan.lidar_mode` (`1024x20`: 1024 columns, 20 turns a second), from the
 same configuration call, as the sensor says it, or `null` when it does not say it; a set command's `before` and
 `after` carry it too. No command sets it (the driver keeps the sensor's own mode). metrolla-edge compares its rate
-with the perception profile the unit runs and warns when they differ, at `sensors add` and in `metroctl doctor`'s
-`scan-rate` check (A-77); it never switches the profile itself. A host that does not know `scan` leaves it out.
+with the perception profile the unit runs and warns when they differ, at `sensors add <model>@<ip>` and in
+`metroctl doctor`'s `scan-rate` check (A-77; a lidar added any other way, such as `sensors add --model` or the web
+app, is checked by doctor alone); it never switches the profile itself. A host that does not know `scan` leaves it
+out.
 
 `get-net` reports `ptp.clock_source` as `ptp`, `internal` or `sync-pulse`, the firmware's own
 profile name as `ptp.sensor_profile`, and `ptp.domain` as `null` (no call reads it).
